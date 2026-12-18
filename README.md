@@ -103,9 +103,11 @@ placement, guid dedup and the notetype self-upgrade — see
 Releases: `.github/workflows/ci.yml` runs the tests and builds the package on
 every PR/push and (re)publishes `dist/language-skill-up-sync.ankiaddon` as a
 GitHub Release tagged `anki-addon-v<human_version from manifest.json>` on
-pushes to `main`. The Language Skill Up app additionally serves the latest
-package from its own `public/downloads/` — refresh that copy from the release
-asset when bumping `human_version`.
+pushes to `main`. The Language Skill Up app needs no copy of the package: its
+`/downloads/language-skill-up-sync.ankiaddon` URL redirects to
+`releases/latest/download/language-skill-up-sync.ankiaddon` here, and the
+app's "latest add-on version" chip reads the `releases/latest` API — so the
+newest release is live in the app as soon as CI publishes it.
 
 The UI strings live in `__init__.py` and are English-only (Anki add-on
 convention); every web-app string stays in the app's `src/shared/i18n/`
