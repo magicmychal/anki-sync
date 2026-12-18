@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only token by default; the release job grants contents: write at job
+# level.
+permissions:
+  contents: read
+
+jobs:
+  # Test the sync core and build the .ankiaddon package on every PR/push.
+  # ubuntu-latest ships python3 + zip, so no setup actions are needed;
+  # build.sh is a plain zip.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Add-on tests
+        run: |
+          python3 -m pip install -r requirements-dev.txt
+          python3 -m pytest tests -v
+      - name: Build the .ankiaddon package
+        run: bash build.sh
+      - name: Upload the package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: language-skill-up-sync.ankiaddon
+          path: dist/language-skill-up-sync.ankiaddon
+          retention-days: 30
+
+  # Release: on pushes to main, (re)publish the built .ankiaddon as a GitHub
+  # Release asset tagged anki-addon-v<human_version from manifest.json>.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the .ankiaddon package
+        run: bash build.sh
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(python3 -c "import json; print(json.load(open('manifest.json'))['human_version'])")
+          tag="anki-addon-v${version}"
+          asset="dist/language-skill-up-sync.ankiaddon"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" --clobber
+          else
+            gh release create "$tag" "$asset" \
+              --title "Language Skill Up Sync ${version}" \
+              --notes "Anki add-on package (requires Anki 2.1.50+). Install in Anki: Tools → Add-ons → Install from file. See README.md."
+          fi

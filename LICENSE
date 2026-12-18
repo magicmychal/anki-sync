@@ -1,0 +1,44 @@
+# Proprietary License — Language Skill Up
+
+Copyright (c) 2026 Michał Pawlicki. All rights reserved.
+
+The software in this repository ("Language Skill Up", package
+`llm-language-stories`) and its source code are the confidential and
+proprietary property of the copyright owner. This is NOT an open-source
+license; no open-source license (Apache-2.0, MIT, GPL, or any other) applies
+to this code.
+
+Any copies of this software that were received while it was distributed under
+the Apache-2.0 license remain governed by that license; that grant is
+irrevocable. For all other copies, the terms below apply.
+
+Except with the copyright owner's prior written permission, you may NOT:
+
+- copy, modify, merge, publish, distribute, sublicense, or sell the software;
+- prepare derivative works of the software;
+- use the software to provide a hosted, managed, or "software as a service"
+  offering to any third party;
+- remove, obscure, or alter any copyright or attribution notice.
+
+## How to get rights
+
+- **Hosted service:** use the hosted instance at
+  <https://llm-language-stories.beetal-bebop.ts.net/> under its Terms of
+  Service and Privacy Policy.
+- **Self-hosting / commercial use:** available only under a separate written
+  commercial license agreement. Contact Michał Pawlicki
+  <github@quickclicker.click>, or the administrator address shown on the
+  hosted instance's Terms page.
+
+## Third-party components
+
+Third-party dependencies and the text-to-speech voice models each keep their
+own licenses (see `package.json`, `tts/`, and the voice table in `README.md`).
+This license covers only the original code in this repository.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT. IN NO EVENT SHALL THE
+COPYRIGHT OWNER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -1,0 +1,706 @@
+"""Language Skill Up Sync — the sync core (anki-addon-sync).
+
+Pulls the user's global glossary from the app server over HTTPS with a bearer
+token (GET /api/anki-sync/glossary) and writes the notes into the collection
+natively via mw.col — no AnkiConnect, no direct SQLite access.
+
+Note-shape parity with the app's .apkg export (src/lib/ankiExport.ts) is the
+point of this module: model "LL Language Stories", the dated deck returned by
+the server, the five fields (Word/Translation/SentenceTarget/SentenceTrans/
+Audio), content-based guids, `lls_<id>` tags — so add-on syncs and .apkg
+imports dedup against each other. Nothing is ever deleted from Anki.
+
+target-language-beta: the word fields are language-neutral (Word /
+SentenceTarget, renamed from German / SentenceDe). Existing notetypes are
+renamed IN PLACE (same field ords, same templates, same guids and model id),
+so old notes keep their content and keep deduping against new syncs; the
+pull payload accepts both the canonical keys (word / sentenceTarget) and the
+legacy aliases (german / sentenceDe) from older servers.
+
+anki-audio-speed: the sync options dialog (dialog.py) passes per-sync options
+through pull()/pull_all()/sync_all()/sync_collection(): `speed` (None = the
+server's profile pace) is sent as ?speed=, `force` as ?force=1 (regenerate all
+audio — the server then bypasses its TTS cache), and `regenerate_audio=False`
+makes already-present notes keep their existing Audio field and media file
+while notes new to Anki still get audio. fetch_preview() backs the dialog's
+"Play sample" button.
+
+This module is importable without Anki (the tests run against a fake
+collection); only __init__.py touches aqt/mw.
+"""
+
+import base64
+import hashlib
+import html
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+# --- note shape, ported verbatim from src/lib/ankiExport.ts ---
+
+MODEL_ID = 1700000000001
+MODEL_NAME = "LL Language Stories"
+FIELD_NAMES = ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]
+
+# target-language-beta: in-place renames of the pre-rename note shape.
+# Field ords, templates, guids and MODEL_ID are unchanged — only the names.
+FIELD_RENAMES = {"German": "Word", "SentenceDe": "SentenceTarget"}
+TEMPLATE_RENAMES = {"Translation → DE": "Translation → Target", "DE → Translation": "Target → Translation"}
+
+# escapeField: Anki field separator, HTML, [sound: tags and newlines.
+# owasp-audit L2: Anki renders fields as HTML in a JS-capable webview and plays
+# any [sound:...] tag in a field, so text fields are HTML-escaped (& < > " ')
+# and "[sound:" is defused before \n -> <br>. The Audio field is built
+# separately from the add-on-chosen file name and keeps its live [sound:...].
+# Byte-for-byte the same as the server's escapeField (src/lib/ankiExport.ts).
+_SOUND_TAG_RE = re.compile(r"\[(sound):", re.IGNORECASE)
+
+
+def escape_field(s):
+    s = (s or "").replace("\x1f", " ")
+    s = html.escape(s, quote=True)
+    s = _SOUND_TAG_RE.sub(r"[\1&#58;", s)
+    return s.replace("\n", "<br>")
+
+
+# noteGuid: content-based and stable across syncs/exports for the same word.
+# anki-addon-sync-sets: set pulls scope the guid as "lls-set:<set id>" — the
+# same scope the server's per-set .apkg export uses — so a word generated for
+# a set (its own sample sentence) is a distinct note from the same word in
+# the global glossary. The no-param global pull keeps the legacy word-only
+# scope, byte-for-byte.
+def note_guid(word, set_id=None):
+    scope = "lls-glossary" if set_id is None else "lls-set:" + set_id
+    payload = json.dumps([scope, MODEL_ID, word], separators=(",", ":"))
+    return "lls-" + hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+MODEL_CSS = (
+    ".card {\n font-family: arial;\n font-size: 20px;\n text-align: center;\n"
+    " color: black;\n background-color: white;\n}\n"
+)
+
+# The card templates, identical to the .apkg export's (anki-card-front-context):
+# each direction carries its own language's sentence on the FRONT, so the
+# example is visible with the question; the audio (the target sentence's)
+# plays only on the BACK (answer side) of both cards.
+CARD_TEMPLATES = [
+    {
+        "Name": "Translation → Target",
+        "Front": "{{Translation}}<br><em>{{SentenceTrans}}</em>",
+        "Back": "{{FrontSide}}<hr id=\"answer\">{{Word}}<br><em>{{SentenceTarget}}</em>{{Audio}}",
+    },
+    {
+        "Name": "Target → Translation",
+        "Front": "{{Word}}<br><em>{{SentenceTarget}}</em>",
+        "Back": "{{FrontSide}}<hr id=\"answer\">{{Translation}}<br><em>{{SentenceTrans}}</em>{{Audio}}",
+    },
+]
+
+
+class SyncError(Exception):
+    """Any sync failure the UI shows as a message."""
+
+
+class TokenInvalidError(SyncError):
+    """401 from the server — the token is missing, unknown or revoked."""
+
+
+class AddonOutdatedError(SyncError):
+    """426 / ANKI_SYNC_ADDON_OUTDATED — the server syncs only the latest
+    add-on version and this one is older (or sent no version at all)."""
+
+
+# Fallback text when the server answers 426 without a parseable {error} body.
+ADDON_OUTDATED_MESSAGE = (
+    "This add-on version is outdated — the server only syncs the latest version. "
+    "Update the add-on (in the app: Settings → Anki Sync → Download the add-on), "
+    "restart Anki, then sync again."
+)
+
+
+def _http_sync_error(e):
+    """Map an HTTPError to the right SyncError. When the server's {error} body
+    names ANKI_SYNC_ADDON_OUTDATED (or the status is 426 Upgrade Required) the
+    pull was refused because this add-on is not the latest — return an
+    AddonOutdatedError carrying the server's message (or the built-in one) so
+    the UI says exactly what to do. Anything else stays the plain
+    "HTTP <code>" error that older add-ons show for every failure."""
+    code = None
+    message = None
+    try:
+        raw = e.read()
+        if raw:
+            err = (json.loads(raw.decode("utf-8")) or {}).get("error") or {}
+            code = err.get("code")
+            message = err.get("message")
+    except Exception:
+        pass
+    if code == "ANKI_SYNC_ADDON_OUTDATED" or e.code == 426:
+        return AddonOutdatedError(message or ADDON_OUTDATED_MESSAGE)
+    return SyncError("The server answered HTTP %s. Check the server URL." % e.code)
+
+
+# Anki loads add-ons once at startup, so installing/updating this add-on
+# always needs a restart — shown on the sync result screen.
+RESTART_NOTE = (
+    "Note: after installing or updating this add-on, restart Anki once to activate it."
+)
+
+
+def result_message(result, speed=None):
+    """The English text of the sync result dialog (counts + restart note).
+
+    anki-addon-sync-sets: accepts the sync_all result {"decks": [...],
+    "failures": [...]}; a bare single-deck sync_collection result (no "decks"
+    key) is still accepted. With exactly one deck and no failures the text is
+    byte-for-byte the 1.1.0 message, so old-server syncs look unchanged.
+    `speed` (anki-audio-speed): when the sync ran with an overwritten speech
+    speed, one extra line notes the effective speed; None keeps the 1.x text.
+    """
+    speed_note = "Audio for this sync was created at %g×.\n\n" % speed if speed is not None else ""
+    if "decks" in result:
+        decks = result["decks"]
+        failures = result.get("failures") or []
+    else:
+        decks = [result]
+        failures = []
+    if len(decks) == 1 and not failures:
+        d = decks[0]
+        if d["total"] == 0:
+            return "Nothing to sync — your glossary is empty.\n\n" + RESTART_NOTE
+        return (
+            "Sync complete — deck: %s\n\n"
+            "%d words: %d added, %d updated, %d already in Anki.\n"
+            "%d without audio (synthesis skipped on the server).\n\n"
+            "Re-syncs update the same cards; nothing is ever deleted from Anki.\n\n%s%s"
+            % (
+                d["deck"],
+                d["total"],
+                d["added"],
+                d["updated"],
+                d["already_present"],
+                d["skipped_audio"],
+                speed_note,
+                RESTART_NOTE,
+            )
+        )
+    if not failures and all(d["total"] == 0 for d in decks):
+        return "Nothing to sync — your glossary is empty.\n\n" + RESTART_NOTE
+    lines = []
+    for d in decks:
+        if d["total"] == 0:
+            lines.append("%s: no words." % d["deck"])
+        else:
+            lines.append(
+                "%s: %d words: %d added, %d updated, %d already in Anki, %d without audio."
+                % (d["deck"], d["total"], d["added"], d["updated"], d["already_present"], d["skipped_audio"])
+            )
+    for f in failures:
+        lines.append("Could not sync %s: %s" % (f["deck"], f["error"]))
+    lines.append("Re-syncs update the same cards; nothing is ever deleted from Anki.")
+    if speed_note:
+        lines.append(speed_note.rstrip("\n"))
+    return "\n".join(lines) + "\n\n" + RESTART_NOTE
+
+
+# --- the pull ---
+
+# Page size for the paged pull: each page triggers server-side TTS for its
+# entries only, so the add-on can advance its progress bar per page.
+PULL_PAGE_LIMIT = 50
+
+# anki-audio-speed: the dialog's Slow / Normal / Fast choices, as speeds sent to
+# the server (?speed=, validated 0.5-1.5 there — same values as the app's
+# read-aloud speed pills).
+SPEED_PRESETS = {"slow": 0.8, "normal": 1.0, "fast": 1.2}
+
+
+def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, addon_version=None, set_id=None, speed=None, force=False):
+    """GET {serverUrl}/api/anki-sync/glossary with the bearer token.
+
+    Returns the parsed payload { lang, speed, deck, total, entries }.
+    `offset`/`limit` page the entries (the server synthesizes audio for the
+    requested page only and always reports the full glossary size as `total`);
+    without them the whole glossary comes in one response. `opener` is
+    injectable for tests (defaults to urllib.request.urlopen).
+    `addon_version` (when set) is sent as X-LLS-Addon-Version so the server
+    can record which version this device runs.
+    `set_id` (anki-addon-sync-sets) scopes the pull to one personal set —
+    `?set=<id>`, deck named after the set. Without it the request is exactly
+    the 1.1.0 global pull.
+    `speed`/`force` (anki-audio-speed): sent as `?speed=` / `?force=1` only when
+    set — additive params, so requests without them are byte-identical to the
+    pre-change pull and old servers ignore them.
+    """
+    url = server_url.rstrip("/") + "/api/anki-sync/glossary"
+    qs = []
+    if set_id is not None:
+        qs.append("set=" + urllib.parse.quote(set_id, safe=""))
+    if offset is not None:
+        qs.append("offset=%d" % offset)
+    if limit is not None:
+        qs.append("limit=%d" % limit)
+    if speed is not None:
+        qs.append("speed=%s" % urllib.parse.quote("%g" % speed, safe=""))
+    if force:
+        qs.append("force=1")
+    if qs:
+        url += "?" + "&".join(qs)
+    headers = {"Authorization": "Bearer " + token}
+    if addon_version:
+        headers["X-LLS-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise TokenInvalidError(
+                "Token invalid or revoked — generate a new one in Settings."
+            ) from e
+        raise _http_sync_error(e) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+
+
+def pull_sets(server_url, token, timeout=120, opener=None, addon_version=None):
+    """GET {serverUrl}/api/anki-sync/sets with the bearer token.
+
+    anki-addon-sync-sets: the server's list of the user's sync-enabled
+    personal sets, [{ id, name, deck, wordCount }]. Returns None on HTTP 404
+    — a server without the endpoint (pre-1.2.0 server software) just means
+    "no sets to sync", and the add-on falls back to the 1.1.0 global-only
+    behavior without an error. 401 maps to TokenInvalidError like pull().
+    """
+    url = server_url.rstrip("/") + "/api/anki-sync/sets"
+    headers = {"Authorization": "Bearer " + token}
+    if addon_version:
+        headers["X-LLS-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            payload = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise TokenInvalidError(
+                "Token invalid or revoked — generate a new one in Settings."
+            ) from e
+        if e.code == 404:
+            return None
+        raise SyncError("The server answered HTTP %s. Check the server URL." % e.code) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+    return payload.get("sets") or []
+
+
+def pull_all(server_url, token, limit=PULL_PAGE_LIMIT, on_progress=None, timeout=120, opener=None, addon_version=None, set_id=None, speed=None, force=False):
+    """Pull the whole glossary page by page, calling on_progress(done, total)
+    after each page (`total` is None until the first response reports it).
+
+    Returns the merged payload { lang, speed, deck, total, entries } with ALL
+    entries. Against a server without paging (no `total` in the response) the
+    first response already is the whole glossary and is returned as-is.
+    `addon_version` is forwarded to every page's pull (X-LLS-Addon-Version).
+    `speed`/`force` (anki-audio-speed) are forwarded to every page's pull.
+    """
+    entries = []
+    first = None
+    offset = 0
+    while True:
+        payload = pull(server_url, token, timeout=timeout, opener=opener, offset=offset, limit=limit, addon_version=addon_version, set_id=set_id, speed=speed, force=force)
+        if first is None:
+            first = payload
+        page = payload.get("entries") or []
+        entries.extend(page)
+        if "total" not in payload:
+            # Pre-paging server: the single response is the complete glossary.
+            if on_progress:
+                on_progress(len(entries), len(entries))
+            merged = dict(first)
+            merged["entries"] = entries
+            return merged
+        total = payload["total"]
+        if on_progress:
+            on_progress(len(entries), total)
+        if not page or len(page) < limit or len(entries) >= total:
+            merged = dict(first)
+            merged["total"] = total
+            merged["entries"] = entries
+            return merged
+        offset += len(page)
+
+
+def fetch_preview(server_url, token, speed, timeout=30, opener=None, addon_version=None):
+    """GET {serverUrl}/api/anki-sync/preview?speed=<speed> with the bearer token.
+
+    anki-audio-speed: the sync options dialog's "Play sample" button — one fixed
+    sample sentence in the user's target language, synthesized at `speed`.
+    Returns the raw audio bytes. 404 means the server predates previews (the
+    dialog then disables the button); 401/426/network errors map exactly like
+    pull().
+    """
+    url = server_url.rstrip("/") + "/api/anki-sync/preview?speed=" + urllib.parse.quote("%g" % speed, safe="")
+    headers = {"Authorization": "Bearer " + token}
+    if addon_version:
+        headers["X-LLS-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            return res.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise TokenInvalidError(
+                "Token invalid or revoked — generate a new one in Settings."
+            ) from e
+        if e.code == 404:
+            raise SyncError("This server does not offer audio preview.") from e
+        raise _http_sync_error(e) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+
+
+# --- writing notes into the collection (mw.col API, Anki 2.1.50+) ---
+
+
+def entry_word(entry):
+    """The target-language word — canonical `word`, legacy `german` alias."""
+    v = entry.get("word")
+    return v if v is not None else entry.get("german")
+
+
+def entry_sentence(entry):
+    """The sample sentence — canonical `sentenceTarget`, legacy `sentenceDe`."""
+    v = entry.get("sentenceTarget")
+    return v if v is not None else entry.get("sentenceDe")
+
+
+def note_fields(entry, audio_file):
+    return {
+        "Word": escape_field(entry_word(entry)),
+        "Translation": escape_field(entry.get("translation")),
+        "SentenceTarget": escape_field(entry_sentence(entry)),
+        "SentenceTrans": escape_field(entry.get("sentenceTrans")),
+        "Audio": "[sound:%s]" % audio_file if audio_file else "",
+    }
+
+
+def save_model(col, model):
+    """Persist a changed notetype — update_dict on modern Anki, save on 2.1.x."""
+    if hasattr(col.models, "update_dict"):
+        col.models.update_dict(model)
+    else:
+        col.models.save(model)
+
+
+def ensure_model(col, deck_id=None):
+    """The "LL Language Stories" notetype — same name, fields and templates as
+    the .apkg export. Created when missing (pinned to `deck_id` when given, so
+    even notes added through Anki's Add dialog land in the sync deck). An
+    EXISTING notetype is upgraded in place (anki-card-front-context): missing
+    fields are added and the known templates' qfmt/afmt are reset to
+    CARD_TEMPLATES, so installs with an older notetype get the current card
+    layout on the next sync. target-language-beta: the old field/template
+    names (German/SentenceDe, "Translation → DE"/"DE → Translation") are
+    renamed in place — same ords, so existing notes keep their content.
+    Anything extra the user added (fields, templates) is kept."""
+    model = col.models.by_name(MODEL_NAME)
+    if model is None:
+        model = col.models.new(MODEL_NAME)
+        for name in FIELD_NAMES:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in CARD_TEMPLATES:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            if deck_id:
+                t["did"] = deck_id
+            col.models.add_template(model, t)
+        if deck_id:
+            model["did"] = deck_id
+        model["css"] = MODEL_CSS
+        col.models.add_dict(model)
+        return col.models.by_name(MODEL_NAME)
+    changed = False
+    # target-language-beta: rename the legacy field names in place first, so
+    # no duplicate "Word" field is added next to an old "German" one.
+    for f in model["flds"]:
+        new_name = FIELD_RENAMES.get(f["name"])
+        if new_name and new_name not in {g["name"] for g in model["flds"]}:
+            f["name"] = new_name
+            changed = True
+    field_names = {f["name"] for f in model["flds"]}
+    for name in FIELD_NAMES:
+        if name not in field_names:
+            col.models.add_field(model, col.models.new_field(name))
+            changed = True
+    # Same for the legacy template names.
+    for tmpl in model["tmpls"]:
+        new_name = TEMPLATE_RENAMES.get(tmpl["name"])
+        if new_name and new_name not in {t["name"] for t in model["tmpls"]}:
+            tmpl["name"] = new_name
+            changed = True
+    tmpls = {t["name"]: t for t in model["tmpls"]}
+    for tmpl in CARD_TEMPLATES:
+        t = tmpls.get(tmpl["Name"])
+        if t is None:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+            changed = True
+        elif t["qfmt"] != tmpl["Front"] or t["afmt"] != tmpl["Back"]:
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            changed = True
+    if changed:
+        save_model(col, model)
+    return model
+
+
+def write_media(col, filename, data):
+    """Write `filename` into the media folder, replacing any existing file.
+
+    Modern write_data() (backend add_media_file) renames on a name conflict
+    instead of overwriting, and media sync only uploads files whose media-DB
+    entry changed — so an existing file must be removed through the media API
+    first, or a regenerated sound keeps the old bytes and never reaches
+    AnkiWeb/mobile."""
+    import os
+
+    media = col.media
+    if hasattr(media, "write_data"):
+        if hasattr(media, "have"):
+            exists = media.have(filename)
+        else:
+            exists = os.path.exists(os.path.join(media.dir(), filename))
+        if exists:
+            if hasattr(media, "trash_files"):
+                media.trash_files([filename])
+            else:
+                os.remove(os.path.join(media.dir(), filename))
+        media.write_data(filename, data)
+    else:  # older 2.1.x media managers: write into the media dir directly
+        with open(os.path.join(media.dir(), filename), "wb") as f:
+            f.write(data)
+
+
+def find_note_ids_by_guid(col, guid):
+    """Ids of notes carrying this guid.
+
+    `guid:` is NOT an Anki search key — on a real collection
+    find_notes("guid:…") silently matches nothing, which made the
+    already-present dedup against .apkg-imported notes a no-op (and add_note
+    happily accepted a duplicate guid). So on real collections the guid is
+    looked up read-only through the collection's own db proxy; the fake
+    collections in the tests have no `db` and answer the search instead.
+    """
+    db = getattr(col, "db", None)
+    if db is not None and hasattr(db, "scalar"):
+        row = db.scalar("SELECT id FROM notes WHERE guid = ?", guid)
+        return [row] if row else []
+    return col.find_notes("guid:%s" % guid)
+
+
+def drop_cards_except(col, note, keep_ord):
+    """One-way sync: a note this sync JUST added keeps only the ord-0
+    ("Translation → Target") card; the other generated cards are removed.
+
+    Only ever called on new notes in the same sync run — existing notes'
+    cards are never deleted or modified (nothing is ever deleted from Anki).
+    """
+    extra = [c.id for c in note.cards() if getattr(c, "ord", 0) != keep_ord]
+    if not extra:
+        return
+    if hasattr(col, "remove_cards"):
+        col.remove_cards(extra)
+    else:  # 2.1.x name
+        col.rem_cards(extra)
+
+
+def move_cards_to_deck(col, note, deck_id):
+    """Force a note's cards into the sync deck.
+
+    Anki places a new card in the card template's `did` when the notetype has
+    one pinned (GUI-created model, or a model imported from an .apkg whose deck
+    is absent) — the deck id passed to add_note is only a fallback. So after
+    add/update, explicitly move our own note's cards into the payload deck:
+    this is what lands the synced words in the server's dated
+    "Language Skill Up::<Language>::<date>" deck instead of Default, and
+    repairs cards a previous sync misplaced there.
+    """
+    if hasattr(col, "set_deck"):
+        col.set_deck([c.id for c in note.cards()], deck_id)
+
+
+def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audio=True):
+    """Write the pulled payload into the collection. Returns the counts.
+
+    Idempotent: re-syncs update existing notes (found by the `lls_<id>` tag)
+    instead of duplicating; notes that predate the sync (same guid but no
+    `lls_` tag, e.g. from a .apkg import) are counted as already present and
+    left untouched — never moved. Every note the sync owns (added or updated)
+    has its cards set to the payload deck. `on_progress(done, total)` is
+    called after each entry. Nothing is ever deleted.
+    `set_id` (anki-addon-sync-sets) scopes the note guid as "lls-set:<id>" so
+    set cards are distinct notes from the same word in the global glossary.
+    `regenerate_audio` (anki-audio-speed, default True = historical behavior):
+    when False, already-present notes keep their existing Audio field and media
+    file untouched — only notes new to Anki get audio written. Text fields of
+    existing notes still update either way.
+    """
+    entries = payload.get("entries") or []
+    deck_name = payload.get("deck") or "Language Skill Up"
+    # anki-sync-options: the server tells us which card directions to create —
+    # "both" (default, old servers don't send it) or "one_way" (only the
+    # native → target card, ord 0, for NEW notes; existing cards untouched).
+    cards_mode = payload.get("cards", "both")
+    result = {
+        "deck": deck_name,
+        "total": len(entries),
+        "added": 0,
+        "updated": 0,
+        "already_present": 0,
+        "skipped_audio": 0,
+    }
+    if not entries:
+        # Empty glossary: report "nothing to sync" without creating the deck.
+        return result
+    deck_id = col.decks.id(deck_name)
+    model = ensure_model(col, deck_id)
+    for i, entry in enumerate(entries):
+        b64 = entry.get("audioBase64")
+        guid = note_guid(entry_word(entry) or "", set_id=set_id)
+        tag = "lls_%s" % entry["id"]
+        ours = col.find_notes("tag:%s" % tag)
+        # anki-audio-speed: replace the audio of already-present notes only when
+        # "regenerate all audio" is ticked; notes new to Anki always get audio.
+        replace_audio = regenerate_audio or not ours
+        audio_file = None
+        if b64 and replace_audio:
+            audio_file = "lls_%s.mp3" % entry["id"]
+            write_media(col, audio_file, base64.b64decode(b64))
+        elif not b64 and (entry_sentence(entry) or "").strip() and replace_audio:
+            # The server synthesizes audio only for entries with a sentence;
+            # a null here means that synthesis failed — the note still lands.
+            result["skipped_audio"] += 1
+        fields = note_fields(entry, audio_file)
+        if ours:
+            note = col.get_note(ours[0])
+            for name in FIELD_NAMES:
+                if name == "Audio" and not replace_audio:
+                    continue  # keep the existing audio field and media file
+                note[name] = fields[name]
+            col.update_note(note)
+            move_cards_to_deck(col, note, deck_id)
+            result["updated"] += 1
+        else:
+            by_guid = find_note_ids_by_guid(col, guid)
+            if by_guid:
+                result["already_present"] += 1
+            else:
+                note = col.new_note(model)
+                note.guid = guid
+                for name in FIELD_NAMES:
+                    note[name] = fields[name]
+                note.tags = [tag]
+                col.add_note(note, deck_id)
+                if cards_mode == "one_way":
+                    drop_cards_except(col, note, keep_ord=0)
+                move_cards_to_deck(col, note, deck_id)
+                result["added"] += 1
+        if on_progress:
+            on_progress(i + 1, len(entries))
+    return result
+
+
+# --- anki-addon-sync-sets: the full sync — global glossary + every listed set ---
+
+
+def _phase(on_progress, label):
+    """Adapt sync_all's on_progress(done, total, label) to a phase callback."""
+    if on_progress is None:
+        return None
+    return lambda done, total: on_progress(done, total, label)
+
+
+def _pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=None, force=False, regenerate_audio=True):
+    """Pull one set (?set=<id>) and write it. Returns the deck result."""
+    deck_label = s.get("deck") or s.get("name") or s.get("id") or "set"
+    payload = pull_all(
+        server_url, token,
+        on_progress=_phase(on_progress, "Downloading %s…" % deck_label),
+        timeout=timeout, opener=opener, addon_version=addon_version,
+        set_id=s.get("id"), speed=speed, force=force,
+    )
+    return sync_collection(
+        col, payload,
+        on_progress=_phase(on_progress, "Writing %s…" % deck_label),
+        set_id=s.get("id"), regenerate_audio=regenerate_audio,
+    )
+
+
+def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=True):
+    """One sync click: the global glossary (the exact 1.1.0 no-param pull and
+    write) followed by every sync-enabled personal set from
+    GET /api/anki-sync/sets, each pulled with ?set=<id> and written into its
+    own sub-deck.
+
+    Returns {"decks": [per-deck sync_collection results], "failures":
+    [{"deck", "error"}]}. A server without the sets endpoint (404) yields
+    decks == [global] and failures == [] — the 1.1.0 behavior. A failing set
+    pull is retried once; still failing, it is recorded in failures and the
+    remaining sets continue. TokenInvalidError always propagates (a bad token
+    fails everything, as in 1.1.0). Nothing is ever deleted from Anki.
+    `speed`/`force`/`regenerate_audio` (anki-audio-speed) are forwarded to the
+    global pull/write and to every set pull/write.
+    """
+    decks = []
+    failures = []
+    payload = pull_all(
+        server_url, token,
+        on_progress=_phase(on_progress, "Downloading glossary…"),
+        timeout=timeout, opener=opener, addon_version=addon_version,
+        speed=speed, force=force,
+    )
+    decks.append(sync_collection(
+        col, payload,
+        on_progress=_phase(on_progress, "Writing %s…" % (payload.get("deck") or "glossary")),
+        regenerate_audio=regenerate_audio,
+    ))
+
+    sets = None
+    try:
+        sets = pull_sets(server_url, token, timeout=timeout, opener=opener, addon_version=addon_version)
+    except TokenInvalidError:
+        raise
+    except SyncError:
+        try:
+            sets = pull_sets(server_url, token, timeout=timeout, opener=opener, addon_version=addon_version)
+        except TokenInvalidError:
+            raise
+        except SyncError as e:
+            failures.append({"deck": "Set list", "error": str(e)})
+            sets = []
+    if not sets:
+        return {"decks": decks, "failures": failures}
+
+    for s in sets:
+        deck_label = s.get("deck") or s.get("name") or s.get("id") or "set"
+        try:
+            decks.append(_pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio))
+        except TokenInvalidError:
+            raise
+        except SyncError:
+            try:
+                decks.append(_pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio))
+            except TokenInvalidError:
+                raise
+            except SyncError as e:
+                failures.append({"deck": deck_label, "error": str(e)})
+    return {"decks": decks, "failures": failures}
