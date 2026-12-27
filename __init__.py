@@ -10,7 +10,7 @@ manifest.json.
 
 try:
     from aqt import mw
-    from aqt.qt import QAction, QDialog
+    from aqt.qt import QAction, QDialog, QProgressDialog
     from aqt.utils import showInfo, showWarning
 except ModuleNotFoundError:
     # Imported outside Anki (e.g. pytest imports this package when collecting
@@ -102,22 +102,86 @@ def run_with_ui():
     force = bool(options["regenerate"])
     regenerate = bool(options["regenerate"])
 
+    # anki-sync-tts-mistral: manual determinate progress dialog.
+    # mw.taskman.with_progress starts the dialog with max=0 (indeterminate
+    # busy indicator) and Qt does not reliably switch to a determinate bar
+    # when setMaximum() is called later. Instead we fetch all deck counts
+    # upfront (fast ?count_only=1 pulls, no TTS), create a QProgressDialog
+    # with the known grand total, and map per-deck progress to overall 0-100%.
+    progress_dialog = None
+
+    def create_dialog(total, label):
+        nonlocal progress_dialog
+        def create():
+            nonlocal progress_dialog
+            if progress_dialog is not None:
+                progress_dialog.close()
+            progress_dialog = QProgressDialog(label, None, 0, max(total, 1), mw)
+            progress_dialog.setWindowTitle("Sync with Language Skill Up")
+            progress_dialog.setCancelButton(None)
+            progress_dialog.setMinimumDuration(0)
+            progress_dialog.setValue(0)
+            progress_dialog.show()
+        mw.taskman.run_on_main(create)
+
+    def update_dialog(done, total, label):
+        def update():
+            if progress_dialog is not None:
+                progress_dialog.setMaximum(max(total, 1))
+                progress_dialog.setValue(min(done, total))
+                suffix = " — %d/%d cards" % (done, total) if total else ""
+                progress_dialog.setLabelText((label or PROGRESS_LABEL) + suffix)
+        mw.taskman.run_on_main(update)
+
+    def close_dialog():
+        def close():
+            nonlocal progress_dialog
+            if progress_dialog is not None:
+                progress_dialog.close()
+                progress_dialog = None
+        mw.taskman.run_on_main(close)
+
     def task():
-        # anki-addon-sync-sets: one sync now covers the global glossary (the
-        # exact 1.1.0 pull) plus every sync-enabled personal set, each pulled
-        # with ?set=<id> into its own sub-deck. The pull is paged so the
-        # progress bar advances while the server synthesizes audio page by
-        # page; each phase labels itself with the deck it works on. The
-        # add-on's own version goes along so the app can show which version
-        # each device runs (and when an update is available).
+        # Phase 1: fetch counts upfront (fast, no TTS) for a determinate bar.
+        ver = addon_version()
+        deck_totals = []
+        try:
+            sets = sync.pull_sets(server_url, token, addon_version=ver) or []
+        except sync.TokenInvalidError:
+            raise
+        except sync.SyncError:
+            sets = []
+        try:
+            global_count = sync.pull_count(server_url, token, addon_version=ver)
+        except sync.TokenInvalidError:
+            raise
+        except sync.SyncError:
+            global_count = None
+
+        if global_count is not None:
+            deck_totals.append(("glossary", global_count))
+            for s in sets:
+                name = sync.short_deck_name(s.get("deck") or s.get("name") or s.get("id") or "set")
+                deck_totals.append((name, s.get("wordCount", 0)))
+            grand_total = sum(t for _, t in deck_totals)
+            create_dialog(grand_total, "Preparing sync…")
+            tracker = sync.ProgressTracker(deck_totals)
+            on_prog = tracker.wrap(update_dialog)
+        else:
+            # Old server without count_only: fall back to indeterminate.
+            create_dialog(0, PROGRESS_LABEL)
+            on_prog = _progress_callback(PROGRESS_LABEL)
+
+        # Phase 2: the actual sync.
         return sync.sync_all(
             mw.col, server_url, token,
-            on_progress=_progress_callback(PROGRESS_LABEL),
-            addon_version=addon_version(),
+            on_progress=on_prog,
+            addon_version=ver,
             speed=speed, force=force, regenerate_audio=regenerate,
         )
 
     def on_done(future):
+        close_dialog()
         exc = future.exception()
         if exc is not None:
             # TokenInvalid/AddonOutdated already say exactly what to do — show
@@ -131,9 +195,9 @@ def run_with_ui():
             return
         showInfo(sync.result_message(future.result(), speed=speed))
 
-    # Background task with Anki's native progress dialog; collection access
-    # from the task is serialized by the task manager.
-    mw.taskman.with_progress(task, on_done, label=PROGRESS_LABEL, immediate=True)
+    # Background task with manual progress dialog; collection access from the
+    # task is serialized by the task manager.
+    mw.taskman.run_in_background(task, on_done, uses_collection=True)
 
 
 def on_menu_action():

@@ -327,6 +327,39 @@ def pull_sets(server_url, token, timeout=120, opener=None, addon_version=None):
     return payload.get("sets") or []
 
 
+def pull_count(server_url, token, timeout=30, opener=None, addon_version=None, set_id=None):
+    """GET {serverUrl}/api/anki-sync/glossary?count_only=1 — just the word count.
+
+    anki-sync-tts-mistral: the add-on fetches counts upfront (global glossary
+    + each set) so the progress dialog can be determinate (0-100%) from the
+    first moment instead of starting indeterminate and never switching.
+    Returns the total word count, or None on HTTP 404 (old server without
+    count_only support — the caller falls back to per-deck progress).
+    """
+    url = server_url.rstrip("/") + "/api/anki-sync/glossary?count_only=1"
+    if set_id is not None:
+        url += "&set=" + urllib.parse.quote(set_id, safe="")
+    headers = {"Authorization": "Bearer " + token}
+    if addon_version:
+        headers["X-LLS-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            payload = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise TokenInvalidError(
+                "Token invalid or revoked — generate a new one in Settings."
+            ) from e
+        if e.code == 404:
+            return None
+        raise SyncError("The server answered HTTP %s. Check the server URL." % e.code) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+    return payload.get("total")
+
+
 def pull_all(server_url, token, limit=PULL_PAGE_LIMIT, on_progress=None, timeout=120, opener=None, addon_version=None, set_id=None, speed=None, force=False):
     """Pull the whole glossary page by page, calling on_progress(done, total)
     after each page (`total` is None until the first response reports it).
@@ -649,6 +682,64 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
 
 
 # --- anki-addon-sync-sets: the full sync — global glossary + every listed set ---
+
+
+class ProgressTracker:
+    """Maps per-deck on_progress(done, total, label) to overall 0-100% progress.
+
+    anki-sync-tts-mistral: the progress dialog should be determinate from the
+    start. The caller fetches each deck's word count upfront (pull_count for
+    the global glossary, wordCount from pull_sets for sets), builds the ordered
+    deck list, and wraps sync_all's per-deck callback with this tracker. The
+    tracker detects deck transitions by watching the phase label and maps
+    per-deck (done, total) to (cumulative_done + done, grand_total).
+
+    Usage:
+        tracker = ProgressTracker([("glossary", 81), ("Travel", 50), ("Food", 30)])
+        ui_cb = lambda done, total, label: update_dialog(done, total, label)
+        sync.sync_all(col, url, token, on_progress=tracker.wrap(ui_cb))
+    """
+
+    def __init__(self, deck_totals):
+        """deck_totals: ordered list of (deck_key, word_count) tuples.
+
+        deck_key matches the short deck name used in phase labels (e.g.
+        "glossary" for the global pull, or the set's short deck name).
+        """
+        self.deck_totals = list(deck_totals)
+        self.grand_total = sum(t for _, t in deck_totals)
+        self._completed = 0  # sum of totals for fully-processed decks
+        self._current_idx = 0
+        self._last_label = None
+
+    def wrap(self, ui_callback):
+        """Wrap a UI callback so it receives (overall_done, grand_total, label)."""
+        def cb(done, total, label=None):
+            # Detect deck transition: label changed to a different deck's phase.
+            if label and self._last_label and label != self._last_label:
+                new_deck = self._extract_deck(label)
+                old_deck = self._extract_deck(self._last_label)
+                if new_deck and old_deck and new_deck != old_deck:
+                    for i, (key, _) in enumerate(self.deck_totals):
+                        if key == new_deck or short_deck_name(key) == new_deck:
+                            if i > self._current_idx:
+                                for j in range(self._current_idx, i):
+                                    self._completed += self.deck_totals[j][1]
+                                self._current_idx = i
+                            break
+            self._last_label = label
+            overall_done = min(self._completed + done, self.grand_total)
+            ui_callback(overall_done, self.grand_total, label)
+        return cb
+
+    def _extract_deck(self, label):
+        """Extract the deck name from a phase label like 'Downloading X…' or 'Writing X…'."""
+        if not label:
+            return None
+        for prefix in ("Downloading ", "Writing "):
+            if label.startswith(prefix):
+                return label[len(prefix):].rstrip("…").strip()
+        return label
 
 
 def _phase(on_progress, label):

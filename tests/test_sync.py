@@ -1434,3 +1434,96 @@ class DialogImportTests(unittest.TestCase):
         self.assertTrue(callable(dialog._play_preview_file) or not dialog.QT_AVAILABLE)
         # playback-end detection helper exists and is safe without Qt
         self.assertFalse(dialog._preview_is_playing())
+
+
+# --- anki-sync-tts-mistral: pull_count + ProgressTracker for determinate progress ---
+
+
+class PullCountTests(unittest.TestCase):
+    def test_pull_count_sends_count_only_param(self):
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["url"] = req.full_url
+            return FakeRes(json.dumps({"total": 42, "deck": "d"}).encode())
+
+        result = sync.pull_count("https://app.example.com", "t", opener=opener)
+        self.assertEqual(result, 42)
+        self.assertIn("count_only=1", seen["url"])
+
+    def test_pull_count_with_set_id(self):
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["url"] = req.full_url
+            return FakeRes(json.dumps({"total": 10}).encode())
+
+        sync.pull_count("https://app.example.com", "t", opener=opener, set_id="s1")
+        self.assertIn("count_only=1", seen["url"])
+        self.assertIn("set=s1", seen["url"])
+
+    def test_pull_count_404_returns_none(self):
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b"{}"))
+
+        self.assertIsNone(sync.pull_count("https://old.example.com", "t", opener=opener))
+
+    def test_pull_count_401_raises_token_invalid(self):
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull_count("https://app.example.com", "revoked", opener=opener)
+
+
+class ProgressTrackerTests(unittest.TestCase):
+    def test_single_deck_progress_maps_directly(self):
+        tracker = sync.ProgressTracker([("glossary", 100)])
+        calls = []
+        cb = tracker.wrap(lambda d, t, l: calls.append((d, t, l)))
+        cb(0, 100, "Downloading glossary…")
+        cb(50, 100, "Downloading glossary…")
+        cb(100, 100, "Downloading glossary…")
+        self.assertEqual(calls, [(0, 100, "Downloading glossary…"),
+                                  (50, 100, "Downloading glossary…"),
+                                  (100, 100, "Downloading glossary…")])
+
+    def test_multi_deck_progress_accumulates(self):
+        tracker = sync.ProgressTracker([("glossary", 80), ("Travel", 50), ("Food", 30)])
+        calls = []
+        cb = tracker.wrap(lambda d, t, l: calls.append((d, t, l)))
+        # Global glossary: 0→80
+        cb(0, 80, "Downloading glossary…")
+        cb(80, 80, "Downloading glossary…")
+        cb(0, 80, "Writing glossary…")
+        cb(80, 80, "Writing glossary…")
+        # Travel set: 0→50 (overall should be 80→130)
+        cb(0, 50, "Downloading Travel…")
+        cb(50, 50, "Downloading Travel…")
+        # Food set: 0→30 (overall should be 130→160)
+        cb(0, 30, "Downloading Food…")
+        cb(30, 30, "Downloading Food…")
+        # Verify overall progress is cumulative
+        self.assertEqual(calls[0], (0, 160, "Downloading glossary…"))
+        self.assertEqual(calls[1], (80, 160, "Downloading glossary…"))
+        # After glossary completes and Travel starts, overall should include glossary's 80
+        travel_start = next(c for c in calls if "Travel" in c[2])
+        self.assertEqual(travel_start[0], 80)  # 80 (glossary done) + 0 (travel just started)
+        self.assertEqual(travel_start[1], 160)
+        # Final call should be at grand total
+        self.assertEqual(calls[-1], (160, 160, "Downloading Food…"))
+
+    def test_progress_capped_at_grand_total(self):
+        tracker = sync.ProgressTracker([("glossary", 10)])
+        calls = []
+        cb = tracker.wrap(lambda d, t, l: calls.append((d, t)))
+        cb(15, 10, "Downloading glossary…")  # done > total (shouldn't happen but cap it)
+        self.assertEqual(calls[0][0], 10)  # capped at grand_total
+
+    def test_extract_deck_from_labels(self):
+        tracker = sync.ProgressTracker([])
+        self.assertEqual(tracker._extract_deck("Downloading glossary…"), "glossary")
+        self.assertEqual(tracker._extract_deck("Writing Travel…"), "Travel")
+        self.assertEqual(tracker._extract_deck("Downloading przymiotniki pozytywne…"), "przymiotniki pozytywne")
+        self.assertIsNone(tracker._extract_deck(None))
+        self.assertIsNone(tracker._extract_deck(""))
