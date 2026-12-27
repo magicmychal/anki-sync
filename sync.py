@@ -150,60 +150,89 @@ RESTART_NOTE = (
 )
 
 
+def short_deck_name(deck_name):
+    """Strip the 'Language Skill Up::<Lang>::' prefix — show only the set/date name.
+
+    Deck names come from the server as 'Language Skill Up::German::przymiotniki
+    pozytywne' or 'Language Skill Up::German::2026-12-27'. The full path is
+    noise in progress labels and result dialogs; the last component is what
+    the user recognises.
+    """
+    if not deck_name:
+        return deck_name
+    parts = deck_name.split("::")
+    return parts[-1] if parts else deck_name
+
+
+def _deck_result_line(d):
+    """One line of the result list for a single deck — only what's notable.
+
+    Always: short deck name + total word count. Then only the extras that
+    are non-zero: new words, without audio. Updated / already-present counts
+    are the default case and stay hidden to keep the list scannable.
+    """
+    name = short_deck_name(d["deck"])
+    parts = ["%d words" % d["total"]]
+    if d["added"]:
+        parts.append("%d new" % d["added"])
+    if d["skipped_audio"]:
+        parts.append("%d without audio" % d["skipped_audio"])
+    return "<li><b>%s</b> — %s</li>" % (html.escape(name), " — ".join(parts))
+
+
 def result_message(result, speed=None):
     """The English text of the sync result dialog (counts + restart note).
 
-    anki-addon-sync-sets: accepts the sync_all result {"decks": [...],
-    "failures": [...]}; a bare single-deck sync_collection result (no "decks"
-    key) is still accepted. With exactly one deck and no failures the text is
-    byte-for-byte the 1.1.0 message, so old-server syncs look unchanged.
+    anki-sync-result-ui: deck names are shortened (no 'Language Skill Up::
+    <Lang>::' prefix) and the multi-deck case renders as an HTML <ul> so
+    Anki's showInfo shows a scannable bulleted list. Each line shows the
+    total word count plus only the notable diffs (new words, missing audio)
+    and any errors — the verbose '0 added, N updated, 0 already in Anki'
+    breakdown is gone.
+
+    Accepts the sync_all result {"decks": [...], "failures": [...]}; a bare
+    single-deck sync_collection result (no "decks" key) is still accepted.
     `speed` (anki-audio-speed): when the sync ran with an overwritten speech
     speed, one extra line notes the effective speed; None keeps the 1.x text.
     """
-    speed_note = "Audio for this sync was created at %g×.\n\n" % speed if speed is not None else ""
+    speed_note = "Audio for this sync was created at %g×.<br><br>" % speed if speed is not None else ""
     if "decks" in result:
         decks = result["decks"]
         failures = result.get("failures") or []
     else:
         decks = [result]
         failures = []
-    if len(decks) == 1 and not failures:
-        d = decks[0]
-        if d["total"] == 0:
-            return "Nothing to sync — your glossary is empty.\n\n" + RESTART_NOTE
-        return (
-            "Sync complete — deck: %s\n\n"
-            "%d words: %d added, %d updated, %d already in Anki.\n"
-            "%d without audio (synthesis skipped on the server).\n\n"
-            "Re-syncs update the same cards; nothing is ever deleted from Anki.\n\n%s%s"
-            % (
-                d["deck"],
-                d["total"],
-                d["added"],
-                d["updated"],
-                d["already_present"],
-                d["skipped_audio"],
-                speed_note,
-                RESTART_NOTE,
-            )
-        )
     if not failures and all(d["total"] == 0 for d in decks):
-        return "Nothing to sync — your glossary is empty.\n\n" + RESTART_NOTE
-    lines = []
+        return "Nothing to sync — your glossary is empty.<br><br>" + RESTART_NOTE
+
+    items = []
     for d in decks:
         if d["total"] == 0:
-            lines.append("%s: no words." % d["deck"])
+            items.append("<li><b>%s</b> — no words</li>" % html.escape(short_deck_name(d["deck"])))
         else:
-            lines.append(
-                "%s: %d words: %d added, %d updated, %d already in Anki, %d without audio."
-                % (d["deck"], d["total"], d["added"], d["updated"], d["already_present"], d["skipped_audio"])
-            )
+            items.append(_deck_result_line(d))
     for f in failures:
-        lines.append("Could not sync %s: %s" % (f["deck"], f["error"]))
-    lines.append("Re-syncs update the same cards; nothing is ever deleted from Anki.")
-    if speed_note:
-        lines.append(speed_note.rstrip("\n"))
-    return "\n".join(lines) + "\n\n" + RESTART_NOTE
+        items.append(
+            '<li><b>%s</b> — <span style="color:#cc0000;">%s</span></li>'
+            % (html.escape(short_deck_name(f["deck"])), html.escape(f["error"]))
+        )
+
+    footer = "Re-syncs update the same cards; nothing is ever deleted from Anki."
+    if len(decks) == 1 and not failures:
+        # Single deck: header carries the deck name, body is just the counts.
+        d = decks[0]
+        header = "Sync complete — <b>%s</b>" % html.escape(short_deck_name(d["deck"]))
+        parts = ["%d words" % d["total"]]
+        if d["added"]:
+            parts.append("%d new" % d["added"])
+        if d["skipped_audio"]:
+            parts.append("%d without audio" % d["skipped_audio"])
+        body = " — ".join(parts)
+    else:
+        header = "Sync complete."
+        body = "<ul>%s</ul>" % "".join(items)
+
+    return "%s<br><br>%s<br><br>%s<br><br>%s%s" % (header, body, footer, speed_note, RESTART_NOTE)
 
 
 # --- the pull ---
@@ -631,7 +660,7 @@ def _phase(on_progress, label):
 
 def _pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=None, force=False, regenerate_audio=True):
     """Pull one set (?set=<id>) and write it. Returns the deck result."""
-    deck_label = s.get("deck") or s.get("name") or s.get("id") or "set"
+    deck_label = short_deck_name(s.get("deck") or s.get("name") or s.get("id") or "set")
     payload = pull_all(
         server_url, token,
         on_progress=_phase(on_progress, "Downloading %s…" % deck_label),
@@ -670,7 +699,7 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     )
     decks.append(sync_collection(
         col, payload,
-        on_progress=_phase(on_progress, "Writing %s…" % (payload.get("deck") or "glossary")),
+        on_progress=_phase(on_progress, "Writing %s…" % short_deck_name(payload.get("deck") or "glossary")),
         regenerate_audio=regenerate_audio,
     ))
 
