@@ -1527,3 +1527,171 @@ class ProgressTrackerTests(unittest.TestCase):
         self.assertEqual(tracker._extract_deck("Downloading przymiotniki pozytywne…"), "przymiotniki pozytywne")
         self.assertIsNone(tracker._extract_deck(None))
         self.assertIsNone(tracker._extract_deck(""))
+
+
+# --- security hardening 2026-12-27: findings F-1/F-2/F-3 + HTTPS enforcement ---
+
+
+class SanitizeEntryIdTests(unittest.TestCase):
+    """F-1/F-2: entry ids from the server are validated before use in
+    filenames, [sound: tags and Anki search queries."""
+
+    def test_valid_ids_pass_through_unchanged(self):
+        for vid in ["w1", "abc-123", "word_2", "A1b2_C3-d4", "x"]:
+            self.assertEqual(sync.sanitize_entry_id(vid), vid)
+
+    def test_path_traversal_ids_are_rejected(self):
+        for bad in ["../etc/passwd", "..", "a/b", "a\\b", "/etc", "..\\..\\x"]:
+            with self.assertRaises(sync.SyncError):
+                sync.sanitize_entry_id(bad)
+
+    def test_html_injection_ids_are_rejected(self):
+        for bad in ["<script>", 'x"><img', "'><script", "a<b>", "x onerror=alert(1)"]:
+            with self.assertRaises(sync.SyncError):
+                sync.sanitize_entry_id(bad)
+
+    def test_empty_and_non_string_ids_are_rejected(self):
+        for bad in ["", None, 123, ["x"]]:
+            with self.assertRaises(sync.SyncError):
+                sync.sanitize_entry_id(bad)
+
+    def test_sync_skips_entries_with_invalid_ids(self):
+        entries = make_entries()
+        entries[0]["id"] = "../../evil"  # path traversal attempt
+        col = FakeCollection()
+        result = sync.sync_collection(col, make_payload(entries))
+        # The valid entry still syncs; the invalid one is skipped.
+        self.assertEqual(result["added"], 1)
+        self.assertEqual(result["skipped_invalid"], 1)
+        self.assertEqual(len(col.notes), 1)
+        # No file was written for the malicious id.
+        self.assertNotIn("lls_../../evil.mp3", col.media.files)
+        for fname in col.media.files:
+            self.assertNotIn("..", fname)
+            self.assertNotIn("/", fname)
+
+    def test_result_message_shows_skipped_invalid_count(self):
+        result = {"deck": "Language Skill Up::German::2026-11-10", "total": 5,
+                  "added": 3, "updated": 1, "already_present": 0,
+                  "skipped_audio": 0, "skipped_invalid": 1}
+        msg = sync.result_message(result)
+        self.assertIn("1 skipped (invalid id)", msg)
+
+
+class ValidateServerUrlTests(unittest.TestCase):
+    """HTTPS enforcement: production must use https://; http:// is only
+    allowed in DEV mode for localhost."""
+
+    def test_https_urls_are_accepted(self):
+        self.assertEqual(
+            sync.validate_server_url("https://app.example.com/"),
+            "https://app.example.com",
+        )
+        self.assertEqual(
+            sync.validate_server_url("https://app.example.com"),
+            "https://app.example.com",
+        )
+
+    def test_http_is_rejected_without_dev_mode(self):
+        with self.assertRaises(sync.InsecureURLError) as ctx:
+            sync.validate_server_url("http://app.example.com")
+        self.assertIn("https://", str(ctx.exception))
+
+    def test_http_localhost_rejected_without_dev_mode(self):
+        with self.assertRaises(sync.InsecureURLError):
+            sync.validate_server_url("http://localhost:3000")
+
+    def test_http_localhost_accepted_with_dev_mode(self):
+        self.assertEqual(
+            sync.validate_server_url("http://localhost:3000", dev_mode=True),
+            "http://localhost:3000",
+        )
+        self.assertEqual(
+            sync.validate_server_url("http://127.0.0.1:3000/", dev_mode=True),
+            "http://127.0.0.1:3000",
+        )
+
+    def test_http_non_localhost_rejected_even_with_dev_mode(self):
+        with self.assertRaises(sync.InsecureURLError) as ctx:
+            sync.validate_server_url("http://192.168.1.50:3000", dev_mode=True)
+        self.assertIn("localhost", str(ctx.exception))
+
+    def test_empty_url_is_rejected(self):
+        with self.assertRaises(sync.InsecureURLError):
+            sync.validate_server_url("")
+
+    def test_non_http_scheme_is_rejected(self):
+        with self.assertRaises(sync.InsecureURLError):
+            sync.validate_server_url("ftp://app.example.com")
+
+
+class TokenExpiredTests(unittest.TestCase):
+    """Token expiry: the server returns ANKI_SYNC_TOKEN_EXPIRED for expired
+    tokens — the add-on must distinguish this from a plain invalid token."""
+
+    def _expired_opener(self, req, timeout=None):
+        body = json.dumps({"error": {"code": "ANKI_SYNC_TOKEN_EXPIRED",
+                                     "message": "Token expired on 2027-01-01."}}).encode()
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+    def test_pull_401_with_expired_code_raises_token_expired(self):
+        with self.assertRaises(sync.TokenExpiredError) as ctx:
+            sync.pull("https://app.example.com", "old_token", opener=self._expired_opener)
+        self.assertIn("expired", str(ctx.exception).lower())
+
+    def test_pull_401_without_code_raises_token_invalid(self):
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull("https://app.example.com", "bad", opener=opener)
+        # TokenExpiredError is a subclass of SyncError, not TokenInvalidError.
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull("https://app.example.com", "bad", opener=opener)
+
+    def test_pull_sets_401_with_expired_code_raises_token_expired(self):
+        with self.assertRaises(sync.TokenExpiredError):
+            sync.pull_sets("https://app.example.com", "old", opener=self._expired_opener)
+
+    def test_pull_count_401_with_expired_code_raises_token_expired(self):
+        with self.assertRaises(sync.TokenExpiredError):
+            sync.pull_count("https://app.example.com", "old", opener=self._expired_opener)
+
+    def test_token_expired_propagates_through_sync_all(self):
+        def opener(req, timeout=None):
+            body = json.dumps({"error": {"code": "ANKI_SYNC_TOKEN_EXPIRED"}}).encode()
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+        col = FakeCollection()
+        with self.assertRaises(sync.TokenExpiredError):
+            sync.sync_all(col, "https://app.example.com", "old", opener=opener)
+
+
+class ErrorMessageEscapingTests(unittest.TestCase):
+    """F-3: server-provided error messages are HTML-escaped before display."""
+
+    def test_addon_outdated_message_is_html_escaped(self):
+        body = json.dumps({"error": {"code": "ANKI_SYNC_ADDON_OUTDATED",
+                                     "message": "Update to 1.4.0 <script>alert(1)</script>"}}).encode()
+
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 426, "Upgrade Required", {}, io.BytesIO(body))
+
+        with self.assertRaises(sync.AddonOutdatedError) as ctx:
+            sync.pull("https://app.example.com", "t", opener=opener)
+        msg = str(ctx.exception)
+        self.assertNotIn("<script>", msg)
+        self.assertIn("&lt;script&gt;", msg)
+
+    def test_token_expired_message_is_html_escaped(self):
+        body = json.dumps({"error": {"code": "ANKI_SYNC_TOKEN_EXPIRED",
+                                     "message": "Expired <img src=x onerror=alert(1)>"}}).encode()
+
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(body))
+
+        with self.assertRaises(sync.TokenExpiredError) as ctx:
+            sync.pull("https://app.example.com", "t", opener=opener)
+        msg = str(ctx.exception)
+        self.assertNotIn("<img", msg)
+        self.assertIn("&lt;img", msg)
