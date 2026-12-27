@@ -1092,6 +1092,12 @@ class ProgressTracker:
         return label
 
 
+# notes-first-audio: the two phase labels the progress dialog shows (English
+# only, like every add-on string). They carry no server-provided text.
+PHASE_NOTES = "Writing notes…"
+PHASE_AUDIO = "Generating audio…"
+
+
 def _phase(on_progress, label):
     """Adapt sync_all's on_progress(done, total, label) to a phase callback."""
     if on_progress is None:
@@ -1099,50 +1105,123 @@ def _phase(on_progress, label):
     return lambda done, total: on_progress(done, total, label)
 
 
-def _pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=None, force=False, regenerate_audio=True):
-    """Pull one set (?set=<id>) and write it. Returns the deck result."""
-    deck_label = short_deck_name(s.get("deck") or s.get("name") or s.get("id") or "set")
+def _push_deck_notes(col, server_url, token, set_id, on_progress, timeout, opener, addon_version, speed, force, regenerate_audio):
+    """Phase 1 for one deck: text-only pull + note write.
+
+    Returns {"payload", "result", "need_audio", "inline"}. `inline` is True when
+    the server ignored `?audio=0` (a pre-notes-first server): the payload carried
+    base64 audio, so it was written by `sync_collection` exactly as before and
+    there is no audio phase for this deck (AC7 fallback).
+    """
     payload = pull_all(
         server_url, token,
-        on_progress=_phase(on_progress, "Downloading %s…" % deck_label),
         timeout=timeout, opener=opener, addon_version=addon_version,
-        set_id=s.get("id"), speed=speed, force=force,
+        set_id=set_id, speed=speed, force=force, audio=False,
     )
-    return sync_collection(
-        col, payload,
-        on_progress=_phase(on_progress, "Writing %s…" % deck_label),
-        set_id=s.get("id"), regenerate_audio=regenerate_audio,
+    entries = payload.get("entries") or []
+    if any(entry.get("audioBase64") for entry in entries):
+        result = sync_collection(
+            col, payload, on_progress=on_progress, set_id=set_id,
+            regenerate_audio=regenerate_audio,
+        )
+        return {"payload": payload, "result": result, "need_audio": [], "inline": True}
+    written = sync_notes(
+        col, payload, on_progress=on_progress, set_id=set_id,
+        regenerate_audio=regenerate_audio,
+    )
+    return {"payload": payload, "result": written["result"], "need_audio": written["need_audio"], "inline": False}
+
+
+def _pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=None, force=False, regenerate_audio=True):
+    """Pull one set (?set=<id>) and write its notes. Returns the phase-1 dict."""
+    return _push_deck_notes(
+        col, server_url, token, s.get("id"), on_progress, timeout, opener,
+        addon_version, speed, force, regenerate_audio,
     )
 
 
-def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=True):
-    """One sync click: the global glossary (the exact 1.1.0 no-param pull and
-    write) followed by every sync-enabled personal set from
-    GET /api/anki-sync/sets, each pulled with ?set=<id> and written into its
-    own sub-deck.
+def _retry_once(fn):
+    """Run `fn`, retrying a SyncError once. Token errors always propagate.
 
-    Returns {"decks": [per-deck sync_collection results], "failures":
-    [{"deck", "error"}]}. A server without the sets endpoint (404) yields
-    decks == [global] and failures == [] — the 1.1.0 behavior. A failing set
-    pull is retried once; still failing, it is recorded in failures and the
-    remaining sets continue. TokenInvalidError always propagates (a bad token
-    fails everything, as in 1.1.0). Nothing is ever deleted from Anki.
-    `speed`/`force`/`regenerate_audio` (anki-audio-speed) are forwarded to the
-    global pull/write and to every set pull/write.
+    Returns (value, error): error is None on success, the last SyncError when the
+    retry failed too. A bad token fails everything (as in 1.1.0), so it is never
+    swallowed into a per-deck failure.
+    """
+    try:
+        return fn(), None
+    except (TokenInvalidError, TokenExpiredError):
+        raise
+    except SyncError:
+        try:
+            return fn(), None
+        except (TokenInvalidError, TokenExpiredError):
+            raise
+        except SyncError as e:
+            return None, e
+
+
+def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=False, deck_totals=None):
+    """One sync click, in two phases: every note first, then the audio.
+
+    Phase 1 (notes) pulls the global glossary and then every sync-enabled
+    personal set text-only (`?audio=0`) and writes the notes with
+    `sync_notes` — no TTS server-side, so the notes land fast and an
+    interruption still leaves a complete set of notes. Phase 2 (audio) runs only
+    after every deck's notes are written: for each deck it asks
+    POST /api/anki-sync/audio for the ids that still need audio (new notes, or
+    every note with a sentence when "regenerate all audio" is ticked) in
+    chunks of AUDIO_BATCH and writes the media files. An unchanged re-sync
+    therefore requests no audio at all (AC4).
+
+    A server that predates `?audio=0` ignores it and inlines base64 audio; that
+    deck is then written by `sync_collection` exactly as before, single-phase
+    (AC7). A missing audio endpoint (404) or a failing audio request keeps the
+    notes and is reported in the deck's `skipped_audio` / `failures`.
+
+    Returns {"decks": [per-deck results], "failures": [{"deck", "error"}]}.
+    `regenerate_audio` defaults to False here: "regenerate all audio" is an
+    explicit opt-in (the dialog's checkbox starts unticked), and without it an
+    unchanged re-sync must cost no TTS at all (AC4). The inline fallback keeps
+    the same flag, so an old server's re-sync also leaves existing audio alone.
+    `deck_totals` ([(deck_key, word_count)], the counts the dialog already has)
+    fixes the notes-phase total; without it the total grows as decks arrive.
+    `on_progress(done, total, label)` carries sync.PHASE_NOTES or
+    sync.PHASE_AUDIO, cumulative across decks within a phase, plus a
+    "Downloading <deck>…" line before each pull. Nothing is ever deleted.
     """
     decks = []
     failures = []
-    payload = pull_all(
-        server_url, token,
-        on_progress=_phase(on_progress, "Downloading glossary…"),
-        timeout=timeout, opener=opener, addon_version=addon_version,
-        speed=speed, force=force,
+    pending = []
+    notes_total = sum(t for _key, t in deck_totals) if deck_totals else 0
+    notes_done = 0
+
+    def emit(done, total, label):
+        if on_progress:
+            on_progress(done, max(total, 1), label)
+
+    def notes_phase(label, set_id, pull):
+        nonlocal notes_done, notes_total
+        emit(notes_done, notes_total, "Downloading %s…" % short_deck_name(label))
+        base = notes_done
+
+        def cb(done, total):
+            emit(base + done, notes_total or (base + (total or 0)), PHASE_NOTES)
+
+        out = pull(cb)
+        notes_done = base + len(out["payload"].get("entries") or [])
+        if not deck_totals:
+            notes_total += len(out["payload"].get("entries") or [])
+        emit(notes_done, notes_total, PHASE_NOTES)
+        return out
+
+    # ---- Phase 1: notes only ----
+    out = notes_phase(
+        "glossary", None,
+        lambda cb: _push_deck_notes(col, server_url, token, None, cb, timeout, opener, addon_version, speed, force, regenerate_audio),
     )
-    decks.append(sync_collection(
-        col, payload,
-        on_progress=_phase(on_progress, "Writing %s…" % short_deck_name(payload.get("deck") or "glossary")),
-        regenerate_audio=regenerate_audio,
-    ))
+    decks.append(out["result"])
+    if out["need_audio"]:
+        pending.append({"result": out["result"], "payload": out["payload"], "need_audio": out["need_audio"], "set_id": None})
 
     sets = None
     try:
@@ -1157,20 +1236,66 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         except SyncError as e:
             failures.append({"deck": "Set list", "error": str(e)})
             sets = []
-    if not sets:
-        return {"decks": decks, "failures": failures}
 
-    for s in sets:
-        deck_label = s.get("deck") or s.get("name") or s.get("id") or "set"
+    for s in sets or []:
+        deck_name = s.get("deck") or s.get("name") or s.get("id") or "set"
         try:
-            decks.append(_pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio))
+            out, err = _retry_once(lambda: notes_phase(
+                deck_name, s.get("id"),
+                lambda cb: _pull_set_once(col, server_url, token, s, cb, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio),
+            ))
         except (TokenInvalidError, TokenExpiredError):
             raise
-        except SyncError:
+        if err is not None:
+            failures.append({"deck": deck_name, "error": str(err)})
+            continue
+        decks.append(out["result"])
+        if out["need_audio"]:
+            pending.append({"result": out["result"], "payload": out["payload"], "need_audio": out["need_audio"], "set_id": s.get("id")})
+
+    if not pending:
+        return {"decks": decks, "failures": failures}
+
+    # ---- Phase 2: audio for the notes that still need it ----
+    audio_total = sum(len(p["need_audio"]) for p in pending)
+    audio_done = 0
+    for item in pending:
+        ids = item["need_audio"]
+        deck_name = item["payload"].get("deck") or "Language Skill Up"
+        item["result"]["audio_written"] = 0
+        for start in range(0, len(ids), AUDIO_BATCH):
+            chunk = ids[start:start + AUDIO_BATCH]
+            attempt = lambda: pull_audio(
+                server_url, token, chunk, timeout=timeout, opener=opener,
+                addon_version=addon_version, set_id=item["set_id"], speed=speed, force=force,
+            )
             try:
-                decks.append(_pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio))
+                audio_map = attempt()
             except (TokenInvalidError, TokenExpiredError):
                 raise
-            except SyncError as e:
-                failures.append({"deck": deck_label, "error": str(e)})
+            except SyncError:
+                audio_map, err = _retry_once(attempt)
+                if err is not None:
+                    failures.append({"deck": deck_name, "error": str(err)})
+                    item["result"]["skipped_audio"] += len(chunk)
+                    audio_done += len(chunk)
+                    emit(audio_done, audio_total, PHASE_AUDIO)
+                    continue
+            if audio_map is None:
+                # The server has no audio endpoint (404): the notes stay, the
+                # audio is reported as skipped and the next sync retries it.
+                item["result"]["skipped_audio"] += len(chunk)
+                audio_done += len(chunk)
+                emit(audio_done, audio_total, PHASE_AUDIO)
+                continue
+            base = audio_done
+
+            def audio_cb(done, total, _base=base):
+                emit(_base + done, audio_total, PHASE_AUDIO)
+
+            written = sync_audio(col, item["payload"], audio_map, chunk, on_progress=audio_cb)
+            item["result"]["audio_written"] += written["written"]
+            item["result"]["skipped_audio"] += written["skipped"]
+            audio_done = base + len(chunk)
+            emit(audio_done, audio_total, PHASE_AUDIO)
     return {"decks": decks, "failures": failures}
