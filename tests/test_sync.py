@@ -577,6 +577,113 @@ class SyncCoreTests(unittest.TestCase):
 
 
 
+
+class NotesFirstWriteTests(unittest.TestCase):
+    """notes-first-audio (add-on task 2): the write loop split into a text-only
+    phase (sync_notes) and an audio phase (sync_audio). sync_collection keeps its
+    inline behavior for old servers; the two new functions must produce the same
+    note shape and never touch audio they were not asked to write."""
+
+    def test_sync_notes_matches_sync_collection_fields_without_audio(self):
+        inline_col = FakeCollection()
+        sync.sync_collection(inline_col, make_payload())
+        col = FakeCollection()
+        out = sync.sync_notes(col, make_payload())
+        self.assertEqual(out["result"]["added"], 2)
+        self.assertEqual(out["result"]["updated"], 0)
+        self.assertEqual(out["result"]["already_present"], 0)
+        self.assertEqual(len(col.notes), 2)
+        for new, old in zip(col.notes, inline_col.notes):
+            # same word, deck, guid and tag as the inline path
+            self.assertEqual(new.fields[:4], old.fields[:4])
+            self.assertEqual(new.guid, old.guid)
+            self.assertEqual(new.tags, old.tags)
+            self.assertEqual(new.deck_id, old.deck_id)
+            # …but the Audio field is empty and no media was written
+            self.assertEqual(new.fields[4], "")
+        self.assertEqual(col.media.files, {})
+        # only the entry with a sentence needs audio (w2 has none)
+        self.assertEqual(out["need_audio"], ["w1"])
+
+    def test_sync_notes_is_idempotent_and_keeps_existing_audio_untouched(self):
+        col = FakeCollection()
+        sync.sync_notes(col, make_payload())
+        payload = make_payload()
+        sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x01\x02\x03\x04").decode()}, ["w1"])
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        out = sync.sync_notes(col, payload)
+        self.assertEqual(len(col.notes), 2)  # no duplicate
+        self.assertEqual(out["result"]["updated"], 2)
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        # everything has audio now, so nothing is requested again
+        self.assertEqual(out["need_audio"], [])
+        # …unless the user ticked "regenerate all audio"
+        again = sync.sync_notes(col, payload, regenerate_audio=True)
+        self.assertEqual(again["need_audio"], ["w1"])
+
+    def test_sync_notes_resumes_missing_media_after_an_interruption(self):
+        col = FakeCollection()
+        sync.sync_notes(col, make_payload())
+        # the sync "dies" before any audio arrived; the note exists, no media
+        self.assertFalse(col.media.have("lls_w1.mp3"))
+        out = sync.sync_notes(col, make_payload())
+        self.assertEqual(out["need_audio"], ["w1"])
+        # media written but field lost (a half-finished audio write) → still needed
+        col.media.write_data("lls_w1.mp3", b"\x01")
+        out2 = sync.sync_notes(col, make_payload())
+        self.assertEqual(out2["need_audio"], [])
+
+    def test_sync_notes_counts_invalid_ids_and_updates_text_only(self):
+        col = FakeCollection()
+        sync.sync_notes(col, make_payload())
+        payload = make_payload([
+            {"id": "../evil", "word": "boese", "translation": "bad",
+             "sentenceTarget": "x", "sentenceTrans": "x", "audioBase64": None},
+            {"id": "w1", "word": "der Arzt (neu)", "translation": "doctor",
+             "sentenceTarget": "Ich gehe zum Arzt.", "sentenceTrans": "I go to the doctor.",
+             "audioBase64": None},
+        ])
+        out = sync.sync_notes(col, payload)
+        self.assertEqual(out["result"]["skipped_invalid"], 1)
+        self.assertEqual(out["result"]["updated"], 1)
+        self.assertEqual(col.notes[0].fields[0], "der Arzt (neu)")
+        # still no media on disk, so its audio is still requested
+        self.assertEqual(out["need_audio"], ["w1"])
+
+    def test_sync_audio_writes_media_and_the_audio_field(self):
+        col = FakeCollection()
+        payload = make_payload()
+        sync.sync_notes(col, payload)
+        calls = []
+        b64 = base64.b64encode(b"\x01\x02\x03\x04").decode()
+        out = sync.sync_audio(col, payload, {"w1": b64}, ["w1"],
+                              on_progress=lambda d, t: calls.append((d, t)))
+        self.assertEqual(out, {"written": 1, "skipped": 0})
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")
+        self.assertTrue(getattr(col.notes[0], "updated", False))
+        self.assertEqual(calls, [(1, 1)])
+
+    def test_sync_audio_skips_missing_audio_unknown_and_invalid_ids(self):
+        col = FakeCollection()
+        payload = make_payload()
+        sync.sync_notes(col, payload)
+        b64 = base64.b64encode(b"\x01").decode()
+        out = sync.sync_audio(col, payload, {"gone": b64}, ["w1", "../evil", "gone"])
+        self.assertEqual(out, {"written": 0, "skipped": 3})
+        self.assertEqual(col.media.files, {})
+        self.assertEqual(col.notes[0].fields[4], "")
+
+    def test_sync_audio_replaces_existing_media_through_the_media_api(self):
+        col = FakeCollection()
+        payload = make_payload()
+        sync.sync_notes(col, payload)
+        sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x01").decode()}, ["w1"])
+        sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x02").decode()}, ["w1"])
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x02")
+        self.assertIn("lls_w1.mp3", col.media.trashed)
+
+
 class PullTests(unittest.TestCase):
     def test_pull_sends_bearer_and_parses_payload(self):
         seen = {}
@@ -687,6 +794,108 @@ class PullTests(unittest.TestCase):
         self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/glossary?offset=10&limit=5")
 
 
+
+class PullAudioTests(unittest.TestCase):
+    """notes-first-audio (add-on task 3): the batched POST that fetches audio for
+    the notes the first phase wrote. Ids only — the add-on never sends sentence
+    text — and the response is {id: base64} for the ids that have audio."""
+
+    class _Res(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _capture(self, payload=None, status=None, headers=None):
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["method"] = req.get_method()
+            seen["url"] = req.full_url
+            seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+            raw = req.data
+            seen["body"] = json.loads(raw.decode("utf-8")) if raw else None
+            if status is not None:
+                raise urllib.error.HTTPError(req.full_url, status, "err", {}, io.BytesIO(json.dumps(payload or {}).encode()))
+            return self._Res(json.dumps(payload or {}).encode())
+
+        return opener, seen
+
+    def test_pull_audio_posts_a_json_batch_and_maps_the_audio(self):
+        b64 = base64.b64encode(b"\x01\x02").decode()
+        opener, seen = self._capture({"entries": [
+            {"id": "w1", "audioBase64": None},
+            {"id": "w2", "audioBase64": b64},
+        ]})
+        out = sync.pull_audio("https://app.example.com/", "lls_live_secret", ["w1", "w2"],
+                              opener=opener, set_id="s1", speed=1.2, force=True,
+                              addon_version="1.4.0")
+        self.assertEqual(seen["method"], "POST")
+        self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/audio")
+        self.assertEqual(seen["headers"]["authorization"], "Bearer lls_live_secret")
+        self.assertEqual(seen["headers"]["content-type"], "application/json")
+        self.assertEqual(seen["headers"]["x-lls-addon-version"], "1.4.0")
+        self.assertEqual(seen["body"], {"ids": ["w1", "w2"], "set": "s1", "speed": 1.2, "force": True})
+        self.assertEqual(out, {"w2": b64})
+
+    def test_pull_audio_omits_absent_params(self):
+        opener, seen = self._capture({"entries": []})
+        out = sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
+        self.assertEqual(seen["body"], {"ids": ["w1"]})
+        self.assertNotIn("x-lls-addon-version", seen["headers"])
+        self.assertEqual(out, {})
+
+    def test_pull_audio_drops_invalid_ids_before_sending(self):
+        opener, seen = self._capture({"entries": [{"id": "w1", "audioBase64": "QQ=="}]})
+        sync.pull_audio("https://app.example.com", "t", ["w1", "../evil", "ok-id"], opener=opener)
+        self.assertEqual(seen["body"]["ids"], ["w1", "ok-id"])
+
+    def test_pull_audio_ignores_invalid_response_ids(self):
+        opener, _ = self._capture({"entries": [
+            {"id": "../evil", "audioBase64": "QQ=="},
+            {"id": "w1", "audioBase64": "QQ=="},
+            "not-a-dict",
+        ]})
+        out = sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
+        self.assertEqual(out, {"w1": "QQ=="})
+
+    def test_pull_audio_404_means_no_endpoint(self):
+        opener, _ = self._capture(status=404)
+        self.assertIsNone(sync.pull_audio("https://old.example.com", "t", ["w1"], opener=opener))
+
+    def test_pull_audio_maps_auth_and_gate_errors(self):
+        opener, _ = self._capture(status=401)
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull_audio("https://app.example.com", "lls_live_bad", ["w1"], opener=opener)
+        opener, _ = self._capture({"error": {"code": "ANKI_SYNC_ADDON_OUTDATED", "message": "update"}}, status=426)
+        with self.assertRaises(sync.AddonOutdatedError):
+            sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
+
+    def test_pull_audio_unreachable(self):
+        def opener(req, timeout=None):
+            raise urllib.error.URLError("connection refused")
+
+        with self.assertRaises(sync.SyncError) as ctx:
+            sync.pull_audio("https://down.example.com", "t", ["w1"], opener=opener)
+        self.assertIn("Could not reach the server", str(ctx.exception))
+
+    def test_pull_audio_refuses_bad_batches_without_a_request(self):
+        called = []
+
+        def opener(req, timeout=None):
+            called.append(req.full_url)
+            return self._Res(b"{}")
+
+        with self.assertRaises(sync.SyncError):
+            sync.pull_audio("https://app.example.com", "t", [], opener=opener)
+        with self.assertRaises(sync.SyncError):
+            sync.pull_audio("https://app.example.com", "t", ["id-%d" % i for i in range(sync.AUDIO_BATCH + 1)], opener=opener)
+        with self.assertRaises(sync.SyncError):
+            sync.pull_audio("https://app.example.com", "t", ["../evil"], opener=opener)
+        self.assertEqual(called, [])
+
+
 class PullAllTests(unittest.TestCase):
     def _paged_opener(self, n, with_total=True):
         entries_all = [
@@ -730,7 +939,8 @@ class PullAllTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in payload["entries"]], [e["id"] for e in entries_all])
         self.assertEqual(payload["total"], 5)
         self.assertEqual(payload["deck"], "Language Skill Up::German::2026-11-10")
-        self.assertEqual(calls, [(2, 5), (4, 5), (5, 5)])
+        # notes-first-audio: progress fires per entry, not per page.
+        self.assertEqual(calls, [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)])
         self.assertEqual(len(urls), 3)
         self.assertIn("offset=4&limit=2", urls[-1])
 
@@ -759,8 +969,48 @@ class PullAllTests(unittest.TestCase):
                                 on_progress=lambda d, t: calls.append((d, t)), opener=opener)
         self.assertEqual(len(payload["entries"]), 5)
         self.assertNotIn("total", payload)
-        self.assertEqual(calls, [(5, 5)])
+        self.assertEqual(calls, [(1, None), (2, None), (3, None), (4, None), (5, None)])
         self.assertEqual(len(urls), 1)
+
+    def test_pull_sends_audio_param_only_when_text_only(self):
+        # notes-first-audio: ?audio=0 asks the server for the text only.
+        urls = []
+
+        class FakeRes(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=None):
+            urls.append(req.full_url)
+            return FakeRes(json.dumps({"total": 1, "entries": []}).encode())
+
+        sync.pull("https://app.example.com", "t", opener=opener)
+        sync.pull("https://app.example.com", "t", opener=opener, offset=0, limit=200)
+        sync.pull("https://app.example.com", "t", opener=opener, audio=False)
+        sync.pull("https://app.example.com", "t", opener=opener, audio=False, offset=0, limit=200, force=True)
+        self.assertEqual(urls[0], "https://app.example.com/api/anki-sync/glossary")
+        self.assertNotIn("audio=", urls[1])
+        self.assertEqual(urls[2], "https://app.example.com/api/anki-sync/glossary?audio=0")
+        self.assertEqual(urls[3], "https://app.example.com/api/anki-sync/glossary?offset=0&limit=200&force=1&audio=0")
+
+    def test_pull_all_page_limit_follows_the_mode(self):
+        # notes-first-audio: text-only pulls page at 200 (the server's cap), the
+        # inline/fallback mode keeps the historical 50.
+        opener, urls, _ = self._paged_opener(1)
+        sync.pull_all("https://app.example.com", "t", opener=opener)
+        self.assertIn("limit=50", urls[0])
+        self.assertNotIn("audio=", urls[0])
+        opener, urls, _ = self._paged_opener(1)
+        sync.pull_all("https://app.example.com", "t", opener=opener, audio=False)
+        self.assertIn("limit=200", urls[0])
+        self.assertIn("audio=0", urls[0])
+        # an explicit limit still wins in text mode (tests and callsites rely on it)
+        opener, urls, _ = self._paged_opener(1)
+        sync.pull_all("https://app.example.com", "t", opener=opener, audio=False, limit=7)
+        self.assertIn("limit=7", urls[0])
 
     def test_pull_all_propagates_token_error(self):
         def opener(req, timeout=None):
@@ -784,6 +1034,21 @@ class PullAllTests(unittest.TestCase):
 
 
 class ResultMessageTests(unittest.TestCase):
+    def test_result_message_points_at_a_re_run_when_audio_is_missing(self):
+        # notes-first-audio (AC9): an interrupted sync still has all its notes;
+        # the dialog says the missing audio is fetched by simply running it again.
+        missing = {"decks": [{"deck": GLOBAL_DECK, "total": 3, "added": 2, "updated": 1,
+                              "already_present": 0, "skipped_audio": 1, "skipped_invalid": 0}],
+                   "failures": []}
+        msg = sync.result_message(missing)
+        self.assertIn("without audio", msg)
+        self.assertIn("re-run the sync", msg)
+        self.assertIn("nothing is ever deleted", msg)
+        complete = {"decks": [{"deck": GLOBAL_DECK, "total": 3, "added": 0, "updated": 3,
+                               "already_present": 0, "skipped_audio": 0, "skipped_invalid": 0}],
+                    "failures": []}
+        self.assertNotIn("re-run the sync", sync.result_message(complete))
+
     def test_result_message_has_counts_and_restart_note(self):
         result = {"deck": "Language Skill Up::German::2026-11-10", "total": 3,
                   "added": 1, "updated": 2, "already_present": 0, "skipped_audio": 1}
@@ -1239,12 +1504,235 @@ class SyncAllTests(unittest.TestCase):
         seen = []
         sync.sync_all(FakeCollection(), "https://app.example.com", "t", opener=opener,
                       on_progress=lambda d, t, label: seen.append(label))
-        # anki-sync-result-ui: progress labels use short deck names (no prefix)
-        self.assertTrue(any("Downloading" in l for l in seen))
-        self.assertTrue(any("2026-11-15" in l and "Writing" in l for l in seen))
-        self.assertTrue(any("Travel" in l and "Writing" in l for l in seen))
-        self.assertTrue(any("Travel" in l and "Downloading" in l for l in seen))
+        # notes-first-audio: the bar names the two phases; the download line still
+        # carries the short deck name (no "Language Skill Up::" prefix).
+        self.assertTrue(any(l == sync.PHASE_NOTES for l in seen))
+        self.assertTrue(any("Downloading" in l and "glossary" in l for l in seen))
+        self.assertTrue(any("Downloading" in l and "Travel" in l for l in seen))
         self.assertFalse(any("Language Skill Up::" in l for l in seen))
+
+
+
+# --- notes-first-audio (add-on task 4): two phases in sync_all ---
+
+
+def _audio_call(req):
+    return json.loads(req.data.decode("utf-8"))
+
+
+def _audio_ok(skip=(), payload=b"\x01\x02"):
+    """A working /api/anki-sync/audio: audio for every id except `skip`."""
+    def handler(req):
+        ids = _audio_call(req)["ids"]
+        entries = []
+        for eid in ids:
+            if eid in skip:
+                entries.append({"id": eid, "audioBase64": None})
+            else:
+                entries.append({"id": eid, "audioBase64": base64.b64encode(payload).decode()})
+        return FakeRes(json.dumps({"entries": entries}).encode())
+    return handler
+
+
+def _audio_recording(sink, handler=None):
+    handler = handler or _audio_ok()
+    def wrapped(req):
+        sink.append(_audio_call(req))
+        return handler(req)
+    return wrapped
+
+
+def _sentences_page(deck, ids_words):
+    return _page(deck, [_entry(eid, word, sentence="Satz %s." % word) for eid, word in ids_words])
+
+
+class NotesFirstSyncAllTests(unittest.TestCase):
+    """sync_all writes every note first (text-only pulls) and only then fetches
+    audio for the notes that still need it — so an interruption keeps the notes
+    and a re-sync costs no TTS."""
+
+    def _routes(self, *, sets=None, set_handlers=None, audio=None, glossary=None):
+        routes = _standard_routes(sets=sets, set_handlers=set_handlers)
+        routes.append(("/api/anki-sync/audio", audio or _audio_ok()))
+        routes = [(k, v) for k, v in routes if not (k == "/api/anki-sync/glossary" and glossary is not None)]
+        if glossary is not None:
+            routes.append(("/api/anki-sync/glossary", glossary))
+        routes.sort(key=lambda r: 0 if r[0].startswith("set=") else (1 if r[0] == "/api/anki-sync/sets" else (2 if r[0] == "/api/anki-sync/glossary" else 3)))
+        return routes
+
+    def test_every_note_is_written_before_the_first_audio_request(self):
+        col = FakeCollection()
+        notes_at_audio = []
+        audio = _audio_recording([], handler=_audio_ok())
+        def audio_handler(req):
+            notes_at_audio.append(len(col.notes))
+            return audio(req)
+        routes = self._routes(
+            sets=[SET_A],
+            set_handlers={"s1": _ok(_sentences_page(SET_A["deck"], [("wa1", "der Zug")]))},
+            audio=audio_handler,
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])),
+        )
+        opener, calls = _router(routes)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(len(col.notes), 3)
+        # every audio request came after all three notes existed
+        self.assertEqual(notes_at_audio, [3, 3])  # one per deck
+        for note in col.notes:
+            self.assertTrue(note.fields[4].startswith("[sound:lls_"))
+        # every pull asked for text only, at the 200-entry page size
+        for url in calls:
+            if "/api/anki-sync/glossary" in url:
+                self.assertIn("audio=0", url)
+                self.assertIn("limit=200", url)
+
+    def test_second_run_requests_no_audio_and_creates_no_duplicates(self):
+        calls = []
+        routes = self._routes(
+            sets=[],
+            audio=_audio_recording(calls),
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])),
+        )
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(len(calls), 1)
+        calls.clear()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(calls, [])  # AC4: zero audio work on an unchanged re-sync
+        self.assertEqual(len(col.notes), 1)
+        self.assertEqual(result["decks"][0]["updated"], 1)
+        self.assertEqual(result["decks"][0]["added"], 0)
+
+    def test_a_broken_audio_phase_leaves_the_notes_and_the_next_run_resumes(self):
+        routes = self._routes(
+            sets=[],
+            audio=_http_error(500),
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])),
+        )
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        # the notes landed, the audio is reported as failed, nothing is lost
+        self.assertEqual(len(col.notes), 2)
+        self.assertEqual(result["decks"][0]["added"], 2)
+        self.assertEqual(result["decks"][0]["skipped_audio"], 2)
+        self.assertTrue(result["failures"])
+        # the next run fetches audio for exactly the two still-missing ids
+        calls = []
+        routes = self._routes(sets=[], audio=_audio_recording(calls),
+                              glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])))
+        opener2, _ = _router(routes)
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sorted(calls[0]["ids"]), ["g1", "g2"])
+        self.assertEqual(len(col.notes), 2)  # no duplicates
+        for note in col.notes:
+            self.assertTrue(note.fields[4].startswith("[sound:"))
+
+    def test_old_server_ignoring_audio_param_still_writes_audio_inline(self):
+        b64 = base64.b64encode(b"\x09").decode()
+        page = _page(GLOBAL_DECK, [_entry("g1", "der Arzt", sentence="Satz.", audio=b64)])
+        routes = self._routes(sets=[], audio=_audio_ok(), glossary=_ok(page))
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(result["decks"][0]["added"], 1)
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_g1.mp3]")
+        self.assertEqual(col.media.files["lls_g1.mp3"], b"\x09")
+        # the fallback is a single-phase sync: no audio request at all
+        self.assertFalse(any("/api/anki-sync/audio" in u for u in calls))
+
+    def test_speed_without_regenerate_only_fetches_audio_for_new_notes(self):
+        calls = []
+        routes = self._routes(sets=[], audio=_audio_recording(calls),
+                              glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])))
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        calls.clear()
+        # re-sync at a different speed without "regenerate all audio"
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener, speed=0.8)
+        self.assertEqual(calls, [])
+        # a new word arrives → only its audio is fetched, at the new speed
+        routes = self._routes(sets=[], audio=_audio_recording(calls),
+                              glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g3", "die Katze")])))
+        opener2, _ = _router(routes)
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener2, speed=0.8)
+        self.assertEqual(calls, [{"ids": ["g3"], "speed": 0.8}])
+        self.assertEqual(col.media.files["lls_g3.mp3"], b"\x01\x02")
+        self.assertEqual(col.media.files["lls_g1.mp3"], b"\x01\x02")  # untouched
+
+    def test_regenerate_requests_every_entry_with_a_sentence_and_forces_the_cache(self):
+        calls = []
+        routes = self._routes(sets=[], audio=_audio_recording(calls),
+                              glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])))
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        calls.clear()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener,
+                      regenerate_audio=True, force=True)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sorted(calls[0]["ids"]), ["g1", "g2"])
+        self.assertTrue(calls[0]["force"])
+
+    def test_audio_endpoint_absent_keeps_notes_and_counts_the_audio_skipped(self):
+        routes = self._routes(sets=[], audio=_http_error(404),
+                              glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])))
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(len(col.notes), 1)
+        self.assertEqual(result["decks"][0]["skipped_audio"], 1)
+        self.assertEqual(col.notes[0].fields[4], "")
+
+    def test_audio_batches_are_chunked_at_the_server_cap(self):
+        ids = [("g%d" % i, "wort%d" % i) for i in range(sync.AUDIO_BATCH + 5)]
+        # one glossary page big enough to need two audio requests
+        calls = []
+        routes = self._routes(sets=[], audio=_audio_recording(calls), glossary=_ok(_sentences_page(GLOBAL_DECK, ids)))
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual([len(c["ids"]) for c in calls], [sync.AUDIO_BATCH, 5])
+        self.assertEqual(len(col.notes), len(ids))
+
+    def test_sets_request_their_audio_with_the_set_scope(self):
+        calls = []
+        routes = self._routes(
+            sets=[SET_A],
+            set_handlers={"s1": _ok(_sentences_page(SET_A["deck"], [("wa1", "der Zug")]))},
+            audio=_audio_recording(calls),
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])),
+        )
+        opener, _ = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(calls, [{"ids": ["g1"]}, {"ids": ["wa1"], "set": "s1"}])
+        self.assertEqual(len(col.notes), 2)
+
+    def test_progress_reports_both_phases_with_cumulative_values(self):
+        seen = []
+        routes = self._routes(
+            sets=[SET_A],
+            set_handlers={"s1": _ok(_sentences_page(SET_A["deck"], [("wa1", "der Zug")]))},
+            audio=_audio_ok(),
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])),
+        )
+        opener, _ = _router(routes)
+        sync.sync_all(FakeCollection(), "https://app.example.com", "t", opener=opener,
+                      on_progress=lambda d, t, label: seen.append((d, t, label)),
+                      deck_totals=[("glossary", 2), ("Travel", 1)])
+        labels = [label for _d, _t, label in seen]
+        self.assertTrue(any(label == sync.PHASE_NOTES for label in labels))
+        self.assertTrue(any(label == sync.PHASE_AUDIO for label in labels))
+        self.assertTrue(any("Downloading" in label for label in labels))
+        notes = [(d, t) for d, t, label in seen if label == sync.PHASE_NOTES]
+        self.assertEqual(notes[-1], (3, 3))  # cumulative across all decks
+        audio = [(d, t) for d, t, label in seen if label == sync.PHASE_AUDIO]
+        self.assertEqual(audio[-1], (3, 3))  # the three sentences, exact total
 
 
 class SyncCollectionSetIdTests(unittest.TestCase):
@@ -1306,7 +1794,7 @@ class AnkiAudioSpeedTests(unittest.TestCase):
         routes = _standard_routes(sets=[SET_A], set_handlers={"s1": _ok(_page(SET_A["deck"], [_entry("wa1", "der Zug")]))})
         opener, calls = _router(routes)
         col = FakeCollection()
-        with mock.patch.object(sync, "sync_collection", wraps=sync.sync_collection) as sc, \
+        with mock.patch.object(sync, "sync_notes", wraps=sync.sync_notes) as sn, \
                 mock.patch.object(sync, "_pull_set_once", wraps=sync._pull_set_once) as pso:
             sync.sync_all(col, "https://app.example.com", "t", opener=opener,
                           speed=1.2, force=True, regenerate_audio=False)
@@ -1318,8 +1806,8 @@ class AnkiAudioSpeedTests(unittest.TestCase):
         self.assertEqual(pso.call_args.kwargs["speed"], 1.2)
         self.assertEqual(pso.call_args.kwargs["force"], True)
         self.assertEqual(pso.call_args.kwargs["regenerate_audio"], False)
-        # and the global write got regenerate_audio=False (set write via pso)
-        self.assertEqual(sc.call_args.kwargs["regenerate_audio"], False)
+        # both note writes got regenerate_audio=False (global first, then the set)
+        self.assertEqual([c.kwargs["regenerate_audio"] for c in sn.call_args_list], [False, False])
 
     def test_regenerate_off_keeps_existing_audio_and_media_but_updates_text(self):
         col = FakeCollection()

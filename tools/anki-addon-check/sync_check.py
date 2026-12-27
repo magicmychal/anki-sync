@@ -18,6 +18,10 @@ behaviour:
   5. A notetype created by an OLD release (pre-2026-11-07 templates) is upgraded
      in place on sync: templates match CARD_TEMPLATES (sentence on each front,
      {{Audio}} only in the backs), all five fields present.
+  6. notes-first-audio: sync_all writes every note first (the pulls ask for
+     ?audio=0) and only then requests audio, one POST per deck; an unchanged
+     re-sync requests no audio at all; a sync interrupted in the audio phase
+     keeps all its notes and the next run fetches only what is missing.
 
 Local-only by decision (same ADRs as the app repository's tools/anki-import-check):
 NOT part of CI,
@@ -31,9 +35,12 @@ Usage:
 
 import argparse
 import base64
+import io
+import json
 import os
 import sys
 import tempfile
+import urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -136,7 +143,8 @@ def main() -> None:
     pin_model_to_default(col3, sync)
     imported = col3.new_note(col3.models.by_name(sync.MODEL_NAME))
     imported.guid = sync.note_guid("der Arzt")  # same guid as w1, no lls_ tag
-    imported["German"] = "der Arzt"
+    # target-language-beta renamed the field: use the current names, not "German".
+    imported["Word"] = "der Arzt"
     col3.add_note(imported, 1)  # .apkg import lands in its own deck
     result3 = sync.sync_collection(col3, payload)
     if result3["already_present"] != 1 or result3["added"] != 1 or result3["updated"] != 0:
@@ -162,7 +170,10 @@ def main() -> None:
     tmp5 = tempfile.mkdtemp(prefix="anki-addon-check-")
     col5 = Collection(os.path.join(tmp5, "collection.anki2"))
     old = col5.models.new(sync.MODEL_NAME)
-    for name in sync.FIELD_NAMES:
+    # Pre-rename field names (target-language-beta renamed them in place): the
+    # legacy templates below reference {{German}}/{{SentenceDe}}, so the old
+    # notetype must actually carry those fields or Anki refuses to add it.
+    for name in ("German", "Translation", "SentenceDe", "SentenceTrans", "Audio"):
         col5.models.add_field(old, col5.models.new_field(name))
     for tmpl in (
         {"Name": "Translation → DE", "Front": "{{Translation}}",
@@ -189,6 +200,98 @@ def main() -> None:
     if [f["name"] for f in upgraded["flds"]] != sync.FIELD_NAMES:
         fail(f"fields after upgrade: {[f['name'] for f in upgraded['flds']]}")
     print("case 5 ok: old notetype templates are upgraded to the current layout on sync")
+
+    # --- case 6: notes-first-audio — notes first, then audio ---
+    tmp6 = tempfile.mkdtemp(prefix="anki-addon-check-")
+    col6 = Collection(os.path.join(tmp6, "collection.anki2"))
+    deck6 = "Language Skill Up::German::2026-12-27"
+    entries6 = [
+        {"id": "n1", "word": "der Arzt", "translation": "doctor",
+         "sentenceTarget": "Ich gehe zum Arzt.", "sentenceTrans": "I go to the doctor.",
+         "audioBase64": None},
+        {"id": "n2", "word": "das Brot", "translation": "bread",
+         "sentenceTarget": "Das Brot ist frisch.", "sentenceTrans": "The bread is fresh.",
+         "audioBase64": None},
+    ]
+    audio_calls = []
+    notes_at_audio = []
+    audio_failures = [0]
+
+    class FakeRes(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def two_phase_opener(req, timeout=None):
+        url = req.full_url
+        if "/api/anki-sync/sets" in url:
+            return FakeRes(json.dumps({"sets": []}).encode())
+        if "/api/anki-sync/glossary" in url:
+            if "audio=0" not in url:
+                fail("the notes phase must ask for text only (?audio=0 in %r)" % url)
+            return FakeRes(json.dumps(make_payload(deck6, entries6)).encode())
+        if "/api/anki-sync/audio" in url:
+            notes_at_audio.append(len(col6.find_notes("tag:lls_*")))
+            body = json.loads(req.data.decode())
+            audio_calls.append(body)
+            if audio_failures[0]:
+                audio_failures[0] -= 1
+                raise urllib.error.HTTPError(url, 500, "boom", {}, io.BytesIO(b"{}"))
+            return FakeRes(json.dumps({"entries": [
+                {"id": eid, "audioBase64": base64.b64encode(b"\x05\x06").decode()}
+                for eid in body["ids"]
+            ]}).encode())
+        fail("unexpected url %r" % url)
+
+    sync.sync_all(col6, "https://app.example.com", "t", opener=two_phase_opener)
+    if notes_at_audio != [2]:
+        fail("audio was requested before every note existed: %r" % (notes_at_audio,))
+    if len(audio_calls) != 1 or sorted(audio_calls[0]["ids"]) != ["n1", "n2"]:
+        fail("audio batches wrong: %r" % (audio_calls,))
+    if len(col6.find_notes("tag:lls_*")) != 2:
+        fail("expected two notes after the sync")
+    for eid in ("n1", "n2"):
+        path = os.path.join(col6.media.dir(), "lls_%s.mp3" % eid)
+        if not os.path.exists(path):
+            fail("media file lls_%s.mp3 missing from the collection media dir" % eid)
+    note6 = col6.get_note(col6.find_notes("tag:lls_n1")[0])
+    if note6["Audio"] != "[sound:lls_n1.mp3]":
+        fail("audio field not set: %r" % note6["Audio"])
+
+    # an unchanged re-sync asks for no audio at all
+    audio_calls.clear()
+    notes_at_audio.clear()
+    sync.sync_all(col6, "https://app.example.com", "t", opener=two_phase_opener)
+    if audio_calls:
+        fail("an unchanged re-sync requested audio: %r" % (audio_calls,))
+    if len(col6.find_notes("tag:lls_*")) != 2:
+        fail("the re-sync duplicated notes")
+    print("case 6 ok: notes land before any audio, and a re-sync requests none")
+
+    # --- case 7: an interrupted audio phase keeps the notes; the next run resumes ---
+    tmp7 = tempfile.mkdtemp(prefix="anki-addon-check-")
+    col7 = Collection(os.path.join(tmp7, "collection.anki2"))
+    audio_failures[0] = 2  # the audio POST and its one retry both fail
+    audio_calls.clear()
+    notes_at_audio.clear()
+    result7 = sync.sync_all(col7, "https://app.example.com", "t", opener=two_phase_opener)
+    if len(col7.find_notes("tag:lls_*")) != 2:
+        fail("an interrupted audio phase lost notes: %d found" % len(col7.find_notes("tag:lls_*")))
+    if not result7["failures"]:
+        fail("an interrupted audio phase should report a failure")
+    if os.path.exists(os.path.join(col7.media.dir(), "lls_n1.mp3")):
+        fail("no media should have been written by the failed audio phase")
+    audio_calls.clear()
+    sync.sync_all(col7, "https://app.example.com", "t", opener=two_phase_opener)
+    if len(audio_calls) != 1 or sorted(audio_calls[0]["ids"]) != ["n1", "n2"]:
+        fail("the resume should fetch exactly the missing audio: %r" % (audio_calls,))
+    if len(col7.find_notes("tag:lls_*")) != 2:
+        fail("the resume duplicated notes")
+    if not os.path.exists(os.path.join(col7.media.dir(), "lls_n1.mp3")):
+        fail("the resume did not write the missing media")
+    print("case 7 ok: an interrupted audio phase leaves the notes and the next run resumes")
 
     print("ALL OK")
 
