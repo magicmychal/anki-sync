@@ -788,11 +788,38 @@ class ResultMessageTests(unittest.TestCase):
         result = {"deck": "Language Skill Up::German::2026-11-10", "total": 3,
                   "added": 1, "updated": 2, "already_present": 0, "skipped_audio": 1}
         msg = sync.result_message(result)
-        self.assertIn("3 words: 1 added, 2 updated, 0 already in Anki", msg)
+        # anki-sync-result-ui: short deck name, concise diff, no verbose breakdown
+        self.assertIn("2026-11-10", msg)
+        self.assertNotIn("Language Skill Up::German::", msg)
+        self.assertIn("3 words", msg)
+        self.assertIn("1 new", msg)
         self.assertIn("1 without audio", msg)
-        self.assertIn("deck: Language Skill Up::German::2026-11-10", msg)
+        # single deck: no <ul>, just inline counts
+        self.assertNotIn("<ul>", msg)
         # the restart hint after install/update is on the sync result screen
         self.assertIn("restart Anki", msg)
+
+    def test_result_message_multi_deck_uses_html_list(self):
+        result = {
+            "decks": [
+                {"deck": "Language Skill Up::German::2026-11-10", "total": 3,
+                 "added": 1, "updated": 2, "already_present": 0, "skipped_audio": 1},
+                {"deck": "Language Skill Up::German::Travel", "total": 5,
+                 "added": 0, "updated": 5, "already_present": 0, "skipped_audio": 0},
+            ],
+            "failures": [],
+        }
+        msg = sync.result_message(result)
+        self.assertIn("<ul>", msg)
+        self.assertIn("<li>", msg)
+        self.assertIn("2026-11-10", msg)
+        self.assertIn("Travel", msg)
+        self.assertNotIn("Language Skill Up::German::", msg)
+        # only notable diffs shown: "1 new" and "1 without audio" for deck 1,
+        # just "5 words" for deck 2 (no added, no skipped audio)
+        self.assertIn("1 new", msg)
+        self.assertIn("1 without audio", msg)
+        self.assertIn("5 words", msg)
 
     def test_empty_result_message_also_has_restart_note(self):
         msg = sync.result_message({"deck": "d", "total": 0, "added": 0, "updated": 0,
@@ -1137,10 +1164,13 @@ class SyncAllTests(unittest.TestCase):
         self.assertEqual(len(result["decks"]), 1)
         self.assertEqual(result["decks"][0]["deck"], GLOBAL_DECK)
         self.assertFalse(any(_has_set_param(u) for u in calls))
-        # the dialog text is exactly the 1.1.0 one
+        # anki-sync-result-ui: short deck name, concise single-deck message
         msg = sync.result_message(result)
-        self.assertIn("Sync complete — deck: %s" % GLOBAL_DECK, msg)
-        self.assertIn("2 words: 2 added, 0 updated, 0 already in Anki.", msg)
+        self.assertIn("Sync complete", msg)
+        self.assertIn("2026-11-15", msg)
+        self.assertNotIn("Language Skill Up::German::", msg)
+        self.assertIn("2 words", msg)
+        self.assertIn("2 new", msg)
 
     def test_failing_set_is_retried_once_then_reported_others_continue(self):
         routes = _standard_routes(
@@ -1160,7 +1190,10 @@ class SyncAllTests(unittest.TestCase):
         # exactly one retry: two attempts for set=s2
         self.assertEqual(len([u for u in calls if _has_set_param(u) and "s2" in u]), 2)
         msg = sync.result_message(result)
-        self.assertIn("Could not sync %s" % SET_B["deck"], msg)
+        # anki-sync-result-ui: failure shows the short deck name with the error
+        self.assertIn("Food", msg)
+        self.assertIn("HTTP 500", msg)
+        self.assertNotIn("Language Skill Up::German::Food", msg)
         self.assertIn(sync.RESTART_NOTE, msg)
 
     def test_401_on_sets_list_raises_token_invalid(self):
@@ -1206,10 +1239,12 @@ class SyncAllTests(unittest.TestCase):
         seen = []
         sync.sync_all(FakeCollection(), "https://app.example.com", "t", opener=opener,
                       on_progress=lambda d, t, label: seen.append(label))
+        # anki-sync-result-ui: progress labels use short deck names (no prefix)
         self.assertTrue(any("Downloading" in l for l in seen))
-        self.assertTrue(any(GLOBAL_DECK in l and "Writing" in l for l in seen))
-        self.assertTrue(any(SET_A["deck"] in l and "Writing" in l for l in seen))
-        self.assertTrue(any(SET_A["deck"] in l and "Downloading" in l for l in seen))
+        self.assertTrue(any("2026-11-15" in l and "Writing" in l for l in seen))
+        self.assertTrue(any("Travel" in l and "Writing" in l for l in seen))
+        self.assertTrue(any("Travel" in l and "Downloading" in l for l in seen))
+        self.assertFalse(any("Language Skill Up::" in l for l in seen))
 
 
 class SyncCollectionSetIdTests(unittest.TestCase):
