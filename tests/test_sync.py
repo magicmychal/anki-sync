@@ -577,6 +577,113 @@ class SyncCoreTests(unittest.TestCase):
 
 
 
+
+class NotesFirstWriteTests(unittest.TestCase):
+    """notes-first-audio (add-on task 2): the write loop split into a text-only
+    phase (sync_notes) and an audio phase (sync_audio). sync_collection keeps its
+    inline behavior for old servers; the two new functions must produce the same
+    note shape and never touch audio they were not asked to write."""
+
+    def test_sync_notes_matches_sync_collection_fields_without_audio(self):
+        inline_col = FakeCollection()
+        sync.sync_collection(inline_col, make_payload())
+        col = FakeCollection()
+        out = sync.sync_notes(col, make_payload())
+        self.assertEqual(out["result"]["added"], 2)
+        self.assertEqual(out["result"]["updated"], 0)
+        self.assertEqual(out["result"]["already_present"], 0)
+        self.assertEqual(len(col.notes), 2)
+        for new, old in zip(col.notes, inline_col.notes):
+            # same word, deck, guid and tag as the inline path
+            self.assertEqual(new.fields[:4], old.fields[:4])
+            self.assertEqual(new.guid, old.guid)
+            self.assertEqual(new.tags, old.tags)
+            self.assertEqual(new.deck_id, old.deck_id)
+            # …but the Audio field is empty and no media was written
+            self.assertEqual(new.fields[4], "")
+        self.assertEqual(col.media.files, {})
+        # only the entry with a sentence needs audio (w2 has none)
+        self.assertEqual(out["need_audio"], ["w1"])
+
+    def test_sync_notes_is_idempotent_and_keeps_existing_audio_untouched(self):
+        col = FakeCollection()
+        sync.sync_notes(col, make_payload())
+        payload = make_payload()
+        sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x01\x02\x03\x04").decode()}, ["w1"])
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        out = sync.sync_notes(col, payload)
+        self.assertEqual(len(col.notes), 2)  # no duplicate
+        self.assertEqual(out["result"]["updated"], 2)
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        # everything has audio now, so nothing is requested again
+        self.assertEqual(out["need_audio"], [])
+        # …unless the user ticked "regenerate all audio"
+        again = sync.sync_notes(col, payload, regenerate_audio=True)
+        self.assertEqual(again["need_audio"], ["w1"])
+
+    def test_sync_notes_resumes_missing_media_after_an_interruption(self):
+        col = FakeCollection()
+        sync.sync_notes(col, make_payload())
+        # the sync "dies" before any audio arrived; the note exists, no media
+        self.assertFalse(col.media.have("lls_w1.mp3"))
+        out = sync.sync_notes(col, make_payload())
+        self.assertEqual(out["need_audio"], ["w1"])
+        # media written but field lost (a half-finished audio write) → still needed
+        col.media.write_data("lls_w1.mp3", b"\x01")
+        out2 = sync.sync_notes(col, make_payload())
+        self.assertEqual(out2["need_audio"], [])
+
+    def test_sync_notes_counts_invalid_ids_and_updates_text_only(self):
+        col = FakeCollection()
+        sync.sync_notes(col, make_payload())
+        payload = make_payload([
+            {"id": "../evil", "word": "boese", "translation": "bad",
+             "sentenceTarget": "x", "sentenceTrans": "x", "audioBase64": None},
+            {"id": "w1", "word": "der Arzt (neu)", "translation": "doctor",
+             "sentenceTarget": "Ich gehe zum Arzt.", "sentenceTrans": "I go to the doctor.",
+             "audioBase64": None},
+        ])
+        out = sync.sync_notes(col, payload)
+        self.assertEqual(out["result"]["skipped_invalid"], 1)
+        self.assertEqual(out["result"]["updated"], 1)
+        self.assertEqual(col.notes[0].fields[0], "der Arzt (neu)")
+        # still no media on disk, so its audio is still requested
+        self.assertEqual(out["need_audio"], ["w1"])
+
+    def test_sync_audio_writes_media_and_the_audio_field(self):
+        col = FakeCollection()
+        payload = make_payload()
+        sync.sync_notes(col, payload)
+        calls = []
+        b64 = base64.b64encode(b"\x01\x02\x03\x04").decode()
+        out = sync.sync_audio(col, payload, {"w1": b64}, ["w1"],
+                              on_progress=lambda d, t: calls.append((d, t)))
+        self.assertEqual(out, {"written": 1, "skipped": 0})
+        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")
+        self.assertTrue(getattr(col.notes[0], "updated", False))
+        self.assertEqual(calls, [(1, 1)])
+
+    def test_sync_audio_skips_missing_audio_unknown_and_invalid_ids(self):
+        col = FakeCollection()
+        payload = make_payload()
+        sync.sync_notes(col, payload)
+        b64 = base64.b64encode(b"\x01").decode()
+        out = sync.sync_audio(col, payload, {"gone": b64}, ["w1", "../evil", "gone"])
+        self.assertEqual(out, {"written": 0, "skipped": 3})
+        self.assertEqual(col.media.files, {})
+        self.assertEqual(col.notes[0].fields[4], "")
+
+    def test_sync_audio_replaces_existing_media_through_the_media_api(self):
+        col = FakeCollection()
+        payload = make_payload()
+        sync.sync_notes(col, payload)
+        sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x01").decode()}, ["w1"])
+        sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x02").decode()}, ["w1"])
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x02")
+        self.assertIn("lls_w1.mp3", col.media.trashed)
+
+
 class PullTests(unittest.TestCase):
     def test_pull_sends_bearer_and_parses_payload(self):
         seen = {}

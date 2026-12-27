@@ -734,6 +734,56 @@ def move_cards_to_deck(col, note, deck_id):
         col.set_deck([c.id for c in note.cards()], deck_id)
 
 
+def _media_has(col, filename):
+    """Whether the collection already holds `filename` (old managers: on disk)."""
+    import os
+
+    media = col.media
+    if hasattr(media, "have"):
+        return bool(media.have(filename))
+    return os.path.exists(os.path.join(media.dir(), filename))
+
+
+def _write_note(col, entry, entry_id, fields, set_id, deck_id, model, cards_mode, result, replace_audio=True):
+    """Upsert one note and return (note, is_new); note is None when the guid
+    belongs to a note this sync does not own (.apkg import).
+
+    Shared by the inline path (sync_collection) and the notes-first path
+    (sync_notes), so both dedup identically: `lls_<id>` tag first, then the
+    content guid. `replace_audio=False` leaves an existing note's Audio field
+    alone (a new note still takes `fields`, which carries "" in the notes-first
+    phase) — nothing is ever deleted.
+    """
+    guid = note_guid(entry_word(entry) or "", set_id=set_id)
+    tag = "lls_%s" % entry_id
+    ours = col.find_notes("tag:%s" % tag)
+    if ours:
+        note = col.get_note(ours[0])
+        for name in FIELD_NAMES:
+            if name == "Audio" and not replace_audio:
+                continue  # keep the existing audio field and media file
+            note[name] = fields[name]
+        col.update_note(note)
+        move_cards_to_deck(col, note, deck_id)
+        result["updated"] += 1
+        return note, False
+    by_guid = find_note_ids_by_guid(col, guid)
+    if by_guid:
+        result["already_present"] += 1
+        return None, False
+    note = col.new_note(model)
+    note.guid = guid
+    for name in FIELD_NAMES:
+        note[name] = fields[name]
+    note.tags = [tag]
+    col.add_note(note, deck_id)
+    if cards_mode == "one_way":
+        drop_cards_except(col, note, keep_ord=0)
+    move_cards_to_deck(col, note, deck_id)
+    result["added"] += 1
+    return note, True
+
+
 def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audio=True):
     """Write the pulled payload into the collection. Returns the counts.
 
@@ -772,7 +822,6 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
     model = ensure_model(col, deck_id)
     for i, entry in enumerate(entries):
         b64 = entry.get("audioBase64")
-        guid = note_guid(entry_word(entry) or "", set_id=set_id)
         # F-1/F-2: validate the server-provided entry id before using it in
         # the tag, the media filename and the [sound:...] tag. An invalid id
         # (path separators, HTML, etc.) skips this entry — the sync continues
@@ -798,33 +847,118 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
             # a null here means that synthesis failed — the note still lands.
             result["skipped_audio"] += 1
         fields = note_fields(entry, audio_file)
-        if ours:
-            note = col.get_note(ours[0])
-            for name in FIELD_NAMES:
-                if name == "Audio" and not replace_audio:
-                    continue  # keep the existing audio field and media file
-                note[name] = fields[name]
-            col.update_note(note)
-            move_cards_to_deck(col, note, deck_id)
-            result["updated"] += 1
-        else:
-            by_guid = find_note_ids_by_guid(col, guid)
-            if by_guid:
-                result["already_present"] += 1
-            else:
-                note = col.new_note(model)
-                note.guid = guid
-                for name in FIELD_NAMES:
-                    note[name] = fields[name]
-                note.tags = [tag]
-                col.add_note(note, deck_id)
-                if cards_mode == "one_way":
-                    drop_cards_except(col, note, keep_ord=0)
-                move_cards_to_deck(col, note, deck_id)
-                result["added"] += 1
+        _write_note(col, entry, entry_id, fields, set_id, deck_id, model, cards_mode, result, replace_audio=replace_audio)
         if on_progress:
             on_progress(i + 1, len(entries))
     return result
+
+
+def _empty_result(deck_name, total):
+    """The per-deck counters both write phases report (result_message's shape)."""
+    return {
+        "deck": deck_name,
+        "total": total,
+        "added": 0,
+        "updated": 0,
+        "already_present": 0,
+        "skipped_audio": 0,
+        "skipped_invalid": 0,
+    }
+
+
+def sync_notes(col, payload, on_progress=None, set_id=None, regenerate_audio=False):
+    """Notes-first phase 1: write every note's text, no audio at all.
+
+    Same note shape, guid, `lls_<id>` tag, notetype upgrade, deck move and
+    card-direction handling as sync_collection (it shares `_write_note`) — the
+    only difference is that no media is written and an existing note's Audio
+    field is never touched. A new note gets an empty Audio field.
+
+    Returns {"result": <counters>, "need_audio": [entry_id, …]} in payload
+    order: the ids whose audio the second phase must still fetch — the entry has
+    a sample sentence and either "regenerate all audio" was ticked, or the
+    collection does not hold `lls_<id>.mp3` (new note, or an interrupted sync
+    that never wrote it). Nothing is ever deleted.
+
+    `regenerate_audio` defaults to False here (unlike sync_collection's
+    historical True): the notes-first phase must not ask the server to
+    re-synthesize audio that already exists unless the user asked for it —
+    that is the whole saving of the change.
+    """
+    entries = payload.get("entries") or []
+    deck_name = payload.get("deck") or "Language Skill Up"
+    cards_mode = payload.get("cards", "both")
+    result = _empty_result(deck_name, len(entries))
+    need_audio = []
+    if not entries:
+        return {"result": result, "need_audio": need_audio}
+    deck_id = col.decks.id(deck_name)
+    model = ensure_model(col, deck_id)
+    for i, entry in enumerate(entries):
+        try:
+            entry_id = sanitize_entry_id(entry.get("id"))
+        except SyncError:
+            result["skipped_invalid"] += 1
+            if on_progress:
+                on_progress(i + 1, len(entries))
+            continue
+        fields = note_fields(entry, None)
+        note, _is_new = _write_note(col, entry, entry_id, fields, set_id, deck_id, model, cards_mode, result, replace_audio=False)
+        # Only notes this sync owns can be given audio, and only when the server
+        # has a sentence to synthesize.
+        if note is not None and (entry_sentence(entry) or "").strip():
+            filename = "lls_%s.mp3" % entry_id
+            if regenerate_audio or not _media_has(col, filename):
+                need_audio.append(entry_id)
+        if on_progress:
+            on_progress(i + 1, len(entries))
+    return {"result": result, "need_audio": need_audio}
+
+
+def sync_audio(col, payload, audio_map, need_audio, on_progress=None):
+    """Notes-first phase 2: write the fetched audio onto notes phase 1 created.
+
+    `audio_map` is {entry_id: base64} from pull_audio; ids it does not hold (the
+    server answered null: synthesis failed, audio disabled, no sentence) are
+    counted as skipped and the note keeps its empty Audio field — the text is
+    already in Anki and the next sync retries. Ids are re-validated, the note is
+    found by its `lls_<id>` tag (never created here), and the media file is
+    replaced through the media API. Returns {"written": n, "skipped": n}.
+    """
+    total = len(need_audio)
+    written = 0
+    skipped = 0
+    for i, raw_id in enumerate(need_audio):
+        try:
+            entry_id = sanitize_entry_id(raw_id)
+        except SyncError:
+            skipped += 1
+            if on_progress:
+                on_progress(i + 1, total)
+            continue
+        b64 = audio_map.get(entry_id)
+        note_ids = col.find_notes("tag:lls_%s" % entry_id) if b64 else []
+        if not b64 or not note_ids:
+            skipped += 1
+            if on_progress:
+                on_progress(i + 1, total)
+            continue
+        try:
+            data = base64.b64decode(b64)
+        except (ValueError, TypeError):
+            skipped += 1
+            if on_progress:
+                on_progress(i + 1, total)
+            continue
+        filename = "lls_%s.mp3" % entry_id
+        write_media(col, filename, data)
+        note = col.get_note(note_ids[0])
+        note["Audio"] = "[sound:%s]" % filename
+        col.update_note(note)
+        written += 1
+        if on_progress:
+            on_progress(i + 1, total)
+    return {"written": written, "skipped": skipped}
 
 
 # --- anki-addon-sync-sets: the full sync — global glossary + every listed set ---
