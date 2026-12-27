@@ -1,6 +1,6 @@
 # Intent: Notes-first Anki sync with on-demand audio
 
-Author: Michal Pawlicki · Date: 2026-12-27 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-27 · Status: approved
 
 ## Problem
 
