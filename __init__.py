@@ -80,6 +80,15 @@ def run_with_ui():
     config = mw.addonManager.getConfig(__name__) or {}
     server_url = (config.get("serverUrl") or "").strip()
     token = (config.get("token") or "").strip()
+    dev_mode = bool(config.get("devMode"))
+
+    # Security: enforce HTTPS before any token leaves the machine.
+    try:
+        server_url = sync.validate_server_url(server_url, dev_mode=dev_mode)
+    except sync.InsecureURLError as e:
+        showWarning("Sync failed: %s" % e)
+        return
+
     # anki-audio-speed: the sync options dialog opens first (its not-configured
     # state replaces the old showWarning early-returns); the sync starts only
     # from its "Start sync" button.
@@ -147,13 +156,13 @@ def run_with_ui():
         deck_totals = []
         try:
             sets = sync.pull_sets(server_url, token, addon_version=ver) or []
-        except sync.TokenInvalidError:
+        except (sync.TokenInvalidError, sync.TokenExpiredError):
             raise
         except sync.SyncError:
             sets = []
         try:
             global_count = sync.pull_count(server_url, token, addon_version=ver)
-        except sync.TokenInvalidError:
+        except (sync.TokenInvalidError, sync.TokenExpiredError):
             raise
         except sync.SyncError:
             global_count = None
@@ -184,9 +193,9 @@ def run_with_ui():
         close_dialog()
         exc = future.exception()
         if exc is not None:
-            # TokenInvalid/AddonOutdated already say exactly what to do — show
-            # them as-is; everything else gets the generic "Sync failed" frame.
-            if isinstance(exc, (sync.TokenInvalidError, sync.AddonOutdatedError)):
+            # TokenInvalid/TokenExpired/AddonOutdated already say exactly what
+            # to do — show them as-is; everything else gets the generic frame.
+            if isinstance(exc, (sync.TokenInvalidError, sync.TokenExpiredError, sync.AddonOutdatedError)):
                 showWarning("%s" % exc)
             elif isinstance(exc, sync.SyncError):
                 showWarning("Sync failed: %s" % exc)

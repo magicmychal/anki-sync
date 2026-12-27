@@ -108,9 +108,87 @@ class TokenInvalidError(SyncError):
     """401 from the server — the token is missing, unknown or revoked."""
 
 
+class TokenExpiredError(SyncError):
+    """Server reports the token has expired — distinct from invalid/revoked."""
+
+
 class AddonOutdatedError(SyncError):
     """426 / ANKI_SYNC_ADDON_OUTDATED — the server syncs only the latest
     add-on version and this one is older (or sent no version at all)."""
+
+
+class InsecureURLError(SyncError):
+    """serverUrl is not HTTPS (and not a DEV-mode localhost exception)."""
+
+
+# --- security hardening (2026-12-27 security map findings F-1/F-2/F-3) ---
+
+# Entry IDs from the server are used in media filenames ("lls_<id>.mp3"),
+# [sound:...] tags, and Anki search queries ("tag:lls_<id>"). A compromised
+# server could send an id containing path separators or HTML — so the id is
+# validated against a strict allowlist before any use. Ids that fail
+# validation are rejected (the entry is skipped, not sanitized silently).
+_ENTRY_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def sanitize_entry_id(entry_id):
+    """Validate a server-provided entry id against a strict allowlist.
+
+    Returns the id unchanged when it matches ^[a-zA-Z0-9_-]+$ (the expected
+    shape of glossary entry ids). Raises SyncError otherwise — the caller
+    skips the entry rather than risking path traversal (F-1) or [sound: tag
+    breakout (F-2) from a malicious/compromised server.
+    """
+    if not entry_id or not isinstance(entry_id, str):
+        raise SyncError("Server sent an entry with a missing or non-string id.")
+    if not _ENTRY_ID_RE.match(entry_id):
+        raise SyncError(
+            "Server sent an entry with an invalid id (only letters, digits, "
+            "hyphens and underscores are allowed). Skipping this entry."
+        )
+    return entry_id
+
+
+# Dev-mode localhost hosts allowed to use plain http:// (everything else
+# must be https://). The devMode config flag gates this exception.
+_DEV_LOCALHOST_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
+
+
+def validate_server_url(server_url, dev_mode=False):
+    """Enforce HTTPS on the server URL (security map open question #1).
+
+    Production must use https:// — the bearer token is sent on every request
+    and must never travel in cleartext. The only exception is DEV mode
+    (config.json "devMode": true) combined with a localhost host, for local
+    development against a locally-running server.
+
+    Raises InsecureURLError when the URL fails validation. Returns the
+    normalized URL (trailing slash stripped) on success.
+    """
+    if not server_url:
+        raise InsecureURLError("Server URL is not configured.")
+    url = server_url.strip().rstrip("/")
+    lower = url.lower()
+    if lower.startswith("https://"):
+        return url
+    if lower.startswith("http://"):
+        host = urllib.parse.urlparse(url).hostname or ""
+        if dev_mode and host in _DEV_LOCALHOST_HOSTS:
+            return url
+        if dev_mode:
+            raise InsecureURLError(
+                "DEV mode only allows http:// for localhost — got http://%s. "
+                "Use https:// for any non-local server." % host
+            )
+        raise InsecureURLError(
+            "Server URL must use https:// (got http://). The bearer token is "
+            "sent on every request and must not travel in cleartext. For local "
+            'development, set "devMode": true in the add-on config and use a '
+            "localhost URL."
+        )
+    raise InsecureURLError(
+        "Server URL must start with https:// (got %r)." % server_url
+    )
 
 
 # Fallback text when the server answers 426 without a parseable {error} body.
@@ -121,13 +199,13 @@ ADDON_OUTDATED_MESSAGE = (
 )
 
 
-def _http_sync_error(e):
-    """Map an HTTPError to the right SyncError. When the server's {error} body
-    names ANKI_SYNC_ADDON_OUTDATED (or the status is 426 Upgrade Required) the
-    pull was refused because this add-on is not the latest — return an
-    AddonOutdatedError carrying the server's message (or the built-in one) so
-    the UI says exactly what to do. Anything else stays the plain
-    "HTTP <code>" error that older add-ons show for every failure."""
+def _read_error_body(e):
+    """Parse the {error:{code,message}} body of an HTTPError response.
+
+    Returns (code, message) — both None when the body is missing/unparseable.
+    The message is HTML-escaped (F-3): it is shown in Anki's JS-capable
+    webview via showWarning/showInfo.
+    """
     code = None
     message = None
     try:
@@ -135,11 +213,43 @@ def _http_sync_error(e):
         if raw:
             err = (json.loads(raw.decode("utf-8")) or {}).get("error") or {}
             code = err.get("code")
-            message = err.get("message")
+            raw_message = err.get("message")
+            message = html.escape(raw_message, quote=True) if raw_message else None
     except Exception:
         pass
+    return code, message
+
+
+def _raise_for_401(e):
+    """Raise the right error for a 401 — distinguishing expired from invalid.
+
+    The server returns {"error":{"code":"ANKI_SYNC_TOKEN_EXPIRED"}} when the
+    token has passed its expiry date, vs the generic invalid/revoked case.
+    """
+    code, message = _read_error_body(e)
+    if code == "ANKI_SYNC_TOKEN_EXPIRED":
+        raise TokenExpiredError(
+            message or "Your token has expired — generate a new one in Settings → Anki Sync."
+        ) from e
+    raise TokenInvalidError(
+        "Token invalid or revoked — generate a new one in Settings."
+    ) from e
+
+
+def _http_sync_error(e):
+    """Map an HTTPError to the right SyncError. When the server's {error} body
+    names ANKI_SYNC_ADDON_OUTDATED (or the status is 426 Upgrade Required) the
+    pull was refused because this add-on is not the latest — return an
+    AddonOutdatedError carrying the server's message (or the built-in one) so
+    the UI says exactly what to do. Anything else stays the plain
+    "HTTP <code>" error that older add-ons show for every failure."""
+    code, message = _read_error_body(e)
     if code == "ANKI_SYNC_ADDON_OUTDATED" or e.code == 426:
         return AddonOutdatedError(message or ADDON_OUTDATED_MESSAGE)
+    if code == "ANKI_SYNC_TOKEN_EXPIRED":
+        return TokenExpiredError(
+            message or "Your token has expired — generate a new one in Settings."
+        )
     return SyncError("The server answered HTTP %s. Check the server URL." % e.code)
 
 
@@ -168,8 +278,9 @@ def _deck_result_line(d):
     """One line of the result list for a single deck — only what's notable.
 
     Always: short deck name + total word count. Then only the extras that
-    are non-zero: new words, without audio. Updated / already-present counts
-    are the default case and stay hidden to keep the list scannable.
+    are non-zero: new words, without audio, skipped (invalid id). Updated /
+    already-present counts are the default case and stay hidden to keep the
+    list scannable.
     """
     name = short_deck_name(d["deck"])
     parts = ["%d words" % d["total"]]
@@ -177,6 +288,8 @@ def _deck_result_line(d):
         parts.append("%d new" % d["added"])
     if d["skipped_audio"]:
         parts.append("%d without audio" % d["skipped_audio"])
+    if d.get("skipped_invalid"):
+        parts.append("%d skipped (invalid id)" % d["skipped_invalid"])
     return "<li><b>%s</b> — %s</li>" % (html.escape(name), " — ".join(parts))
 
 
@@ -227,6 +340,8 @@ def result_message(result, speed=None):
             parts.append("%d new" % d["added"])
         if d["skipped_audio"]:
             parts.append("%d without audio" % d["skipped_audio"])
+        if d.get("skipped_invalid"):
+            parts.append("%d skipped (invalid id)" % d["skipped_invalid"])
         body = " — ".join(parts)
     else:
         header = "Sync complete."
@@ -288,9 +403,7 @@ def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, a
             return json.loads(res.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise TokenInvalidError(
-                "Token invalid or revoked — generate a new one in Settings."
-            ) from e
+            _raise_for_401(e)
         raise _http_sync_error(e) from e
     except urllib.error.URLError as e:
         raise SyncError("Could not reach the server: %s" % e.reason) from e
@@ -316,9 +429,7 @@ def pull_sets(server_url, token, timeout=120, opener=None, addon_version=None):
             payload = json.loads(res.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise TokenInvalidError(
-                "Token invalid or revoked — generate a new one in Settings."
-            ) from e
+            _raise_for_401(e)
         if e.code == 404:
             return None
         raise SyncError("The server answered HTTP %s. Check the server URL." % e.code) from e
@@ -349,9 +460,7 @@ def pull_count(server_url, token, timeout=30, opener=None, addon_version=None, s
             payload = json.loads(res.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise TokenInvalidError(
-                "Token invalid or revoked — generate a new one in Settings."
-            ) from e
+            _raise_for_401(e)
         if e.code == 404:
             return None
         raise SyncError("The server answered HTTP %s. Check the server URL." % e.code) from e
@@ -417,9 +526,7 @@ def fetch_preview(server_url, token, speed, timeout=30, opener=None, addon_versi
             return res.read()
     except urllib.error.HTTPError as e:
         if e.code == 401:
-            raise TokenInvalidError(
-                "Token invalid or revoked — generate a new one in Settings."
-            ) from e
+            _raise_for_401(e)
         if e.code == 404:
             raise SyncError("This server does not offer audio preview.") from e
         raise _http_sync_error(e) from e
@@ -629,6 +736,7 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
         "updated": 0,
         "already_present": 0,
         "skipped_audio": 0,
+        "skipped_invalid": 0,
     }
     if not entries:
         # Empty glossary: report "nothing to sync" without creating the deck.
@@ -638,14 +746,25 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
     for i, entry in enumerate(entries):
         b64 = entry.get("audioBase64")
         guid = note_guid(entry_word(entry) or "", set_id=set_id)
-        tag = "lls_%s" % entry["id"]
+        # F-1/F-2: validate the server-provided entry id before using it in
+        # the tag, the media filename and the [sound:...] tag. An invalid id
+        # (path separators, HTML, etc.) skips this entry — the sync continues
+        # with the remaining entries rather than failing everything.
+        try:
+            entry_id = sanitize_entry_id(entry.get("id"))
+        except SyncError:
+            result["skipped_invalid"] += 1
+            if on_progress:
+                on_progress(i + 1, len(entries))
+            continue
+        tag = "lls_%s" % entry_id
         ours = col.find_notes("tag:%s" % tag)
         # anki-audio-speed: replace the audio of already-present notes only when
         # "regenerate all audio" is ticked; notes new to Anki always get audio.
         replace_audio = regenerate_audio or not ours
         audio_file = None
         if b64 and replace_audio:
-            audio_file = "lls_%s.mp3" % entry["id"]
+            audio_file = "lls_%s.mp3" % entry_id
             write_media(col, audio_file, base64.b64decode(b64))
         elif not b64 and (entry_sentence(entry) or "").strip() and replace_audio:
             # The server synthesizes audio only for entries with a sentence;
@@ -797,12 +916,12 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     sets = None
     try:
         sets = pull_sets(server_url, token, timeout=timeout, opener=opener, addon_version=addon_version)
-    except TokenInvalidError:
+    except (TokenInvalidError, TokenExpiredError):
         raise
     except SyncError:
         try:
             sets = pull_sets(server_url, token, timeout=timeout, opener=opener, addon_version=addon_version)
-        except TokenInvalidError:
+        except (TokenInvalidError, TokenExpiredError):
             raise
         except SyncError as e:
             failures.append({"deck": "Set list", "error": str(e)})
@@ -814,12 +933,12 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         deck_label = s.get("deck") or s.get("name") or s.get("id") or "set"
         try:
             decks.append(_pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio))
-        except TokenInvalidError:
+        except (TokenInvalidError, TokenExpiredError):
             raise
         except SyncError:
             try:
                 decks.append(_pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addon_version, speed=speed, force=force, regenerate_audio=regenerate_audio))
-            except TokenInvalidError:
+            except (TokenInvalidError, TokenExpiredError):
                 raise
             except SyncError as e:
                 failures.append({"deck": deck_label, "error": str(e)})

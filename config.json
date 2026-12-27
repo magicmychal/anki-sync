@@ -1,4 +1,5 @@
 {
   "serverUrl": "https://llm-language-stories.beetal-bebop.ts.net/",
-  "token": ""
+  "token": "",
+  "devMode": false
 }
