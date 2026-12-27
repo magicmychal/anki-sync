@@ -730,7 +730,8 @@ class PullAllTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in payload["entries"]], [e["id"] for e in entries_all])
         self.assertEqual(payload["total"], 5)
         self.assertEqual(payload["deck"], "Language Skill Up::German::2026-11-10")
-        self.assertEqual(calls, [(2, 5), (4, 5), (5, 5)])
+        # notes-first-audio: progress fires per entry, not per page.
+        self.assertEqual(calls, [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)])
         self.assertEqual(len(urls), 3)
         self.assertIn("offset=4&limit=2", urls[-1])
 
@@ -759,8 +760,48 @@ class PullAllTests(unittest.TestCase):
                                 on_progress=lambda d, t: calls.append((d, t)), opener=opener)
         self.assertEqual(len(payload["entries"]), 5)
         self.assertNotIn("total", payload)
-        self.assertEqual(calls, [(5, 5)])
+        self.assertEqual(calls, [(1, None), (2, None), (3, None), (4, None), (5, None)])
         self.assertEqual(len(urls), 1)
+
+    def test_pull_sends_audio_param_only_when_text_only(self):
+        # notes-first-audio: ?audio=0 asks the server for the text only.
+        urls = []
+
+        class FakeRes(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=None):
+            urls.append(req.full_url)
+            return FakeRes(json.dumps({"total": 1, "entries": []}).encode())
+
+        sync.pull("https://app.example.com", "t", opener=opener)
+        sync.pull("https://app.example.com", "t", opener=opener, offset=0, limit=200)
+        sync.pull("https://app.example.com", "t", opener=opener, audio=False)
+        sync.pull("https://app.example.com", "t", opener=opener, audio=False, offset=0, limit=200, force=True)
+        self.assertEqual(urls[0], "https://app.example.com/api/anki-sync/glossary")
+        self.assertNotIn("audio=", urls[1])
+        self.assertEqual(urls[2], "https://app.example.com/api/anki-sync/glossary?audio=0")
+        self.assertEqual(urls[3], "https://app.example.com/api/anki-sync/glossary?offset=0&limit=200&force=1&audio=0")
+
+    def test_pull_all_page_limit_follows_the_mode(self):
+        # notes-first-audio: text-only pulls page at 200 (the server's cap), the
+        # inline/fallback mode keeps the historical 50.
+        opener, urls, _ = self._paged_opener(1)
+        sync.pull_all("https://app.example.com", "t", opener=opener)
+        self.assertIn("limit=50", urls[0])
+        self.assertNotIn("audio=", urls[0])
+        opener, urls, _ = self._paged_opener(1)
+        sync.pull_all("https://app.example.com", "t", opener=opener, audio=False)
+        self.assertIn("limit=200", urls[0])
+        self.assertIn("audio=0", urls[0])
+        # an explicit limit still wins in text mode (tests and callsites rely on it)
+        opener, urls, _ = self._paged_opener(1)
+        sync.pull_all("https://app.example.com", "t", opener=opener, audio=False, limit=7)
+        self.assertIn("limit=7", urls[0])
 
     def test_pull_all_propagates_token_error(self):
         def opener(req, timeout=None):

@@ -355,6 +355,10 @@ def result_message(result, speed=None):
 # Page size for the paged pull: each page triggers server-side TTS for its
 # entries only, so the add-on can advance its progress bar per page.
 PULL_PAGE_LIMIT = 50
+# notes-first-audio: the text-only phase asks for bigger pages — the server's
+# MAX_PAGE_LIMIT is 200 and a page carries no audio, so fewer round trips and
+# no base64 in memory. The inline/fallback mode keeps the historical 50.
+TEXT_PULL_PAGE_LIMIT = 200
 
 # anki-audio-speed: the dialog's Slow / Normal / Fast choices, as speeds sent to
 # the server (?speed=, validated 0.5-1.5 there — same values as the app's
@@ -362,7 +366,7 @@ PULL_PAGE_LIMIT = 50
 SPEED_PRESETS = {"slow": 0.8, "normal": 1.0, "fast": 1.2}
 
 
-def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, addon_version=None, set_id=None, speed=None, force=False):
+def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, addon_version=None, set_id=None, speed=None, force=False, audio=True):
     """GET {serverUrl}/api/anki-sync/glossary with the bearer token.
 
     Returns the parsed payload { lang, speed, deck, total, entries }.
@@ -378,6 +382,10 @@ def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, a
     `speed`/`force` (anki-audio-speed): sent as `?speed=` / `?force=1` only when
     set — additive params, so requests without them are byte-identical to the
     pre-change pull and old servers ignore them.
+    `audio=False` (notes-first-audio): sent as `?audio=0` — the server then
+    returns the text with `audioBase64: null` and synthesizes nothing. A server
+    that predates the param ignores it and still inlines audio (the caller
+    detects that and keeps the single-phase behavior).
     """
     url = server_url.rstrip("/") + "/api/anki-sync/glossary"
     qs = []
@@ -391,6 +399,8 @@ def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, a
         qs.append("speed=%s" % urllib.parse.quote("%g" % speed, safe=""))
     if force:
         qs.append("force=1")
+    if not audio:
+        qs.append("audio=0")
     if qs:
         url += "?" + "&".join(qs)
     headers = {"Authorization": "Bearer " + token}
@@ -469,36 +479,53 @@ def pull_count(server_url, token, timeout=30, opener=None, addon_version=None, s
     return payload.get("total")
 
 
-def pull_all(server_url, token, limit=PULL_PAGE_LIMIT, on_progress=None, timeout=120, opener=None, addon_version=None, set_id=None, speed=None, force=False):
+def pull_all(server_url, token, limit=None, on_progress=None, timeout=120, opener=None, addon_version=None, set_id=None, speed=None, force=False, audio=True):
     """Pull the whole glossary page by page, calling on_progress(done, total)
-    after each page (`total` is None until the first response reports it).
+    for every entry as it arrives (`total` is None until the first response
+    reports it).
 
     Returns the merged payload { lang, speed, deck, total, entries } with ALL
     entries. Against a server without paging (no `total` in the response) the
     first response already is the whole glossary and is returned as-is.
     `addon_version` is forwarded to every page's pull (X-LLS-Addon-Version).
     `speed`/`force` (anki-audio-speed) are forwarded to every page's pull.
+    `audio=False` (notes-first-audio) asks every page for text only
+    (`?audio=0`) and pages at TEXT_PULL_PAGE_LIMIT (200); an explicit `limit`
+    always wins. `on_progress` fires per entry, so the progress bar advances
+    while a big page downloads instead of jumping once per page.
     """
+    if limit is None:
+        limit = PULL_PAGE_LIMIT if audio else TEXT_PULL_PAGE_LIMIT
     entries = []
     first = None
     offset = 0
     while True:
-        payload = pull(server_url, token, timeout=timeout, opener=opener, offset=offset, limit=limit, addon_version=addon_version, set_id=set_id, speed=speed, force=force)
+        payload = pull(server_url, token, timeout=timeout, opener=opener, offset=offset, limit=limit, addon_version=addon_version, set_id=set_id, speed=speed, force=force, audio=audio)
         if first is None:
             first = payload
         page = payload.get("entries") or []
-        entries.extend(page)
-        if "total" not in payload:
-            # Pre-paging server: the single response is the complete glossary.
+        total = payload.get("total") if "total" in payload else None
+        # Per-entry progress: the notes-first phase writes one note per entry, so
+        # the bar should move with the entries that actually arrived.
+        for i in range(len(page)):
             if on_progress:
-                on_progress(len(entries), len(entries))
+                on_progress(offset + i + 1, total)
+        entries.extend(page)
+        if total is None:
+            # Pre-paging server: the single response is the complete glossary.
+            if not page and on_progress:
+                on_progress(0, 0)
             merged = dict(first)
             merged["entries"] = entries
             return merged
-        total = payload["total"]
-        if on_progress:
-            on_progress(len(entries), total)
-        if not page or len(page) < limit or len(entries) >= total:
+        if not page:
+            if on_progress:
+                on_progress(len(entries), total)
+            merged = dict(first)
+            merged["total"] = total
+            merged["entries"] = entries
+            return merged
+        if len(page) < limit or len(entries) >= total:
             merged = dict(first)
             merged["total"] = total
             merged["entries"] = entries
