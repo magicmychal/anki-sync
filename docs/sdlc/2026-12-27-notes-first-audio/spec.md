@@ -1,6 +1,6 @@
 # Spec: Notes-first Anki sync with on-demand audio (add-on side)
 
-From: `intent.md` (2026-12-27) · Status: draft
+From: `intent.md` (2026-12-27) · Status: approved
 
 ## Acceptance criteria
 
