@@ -561,6 +561,76 @@ def fetch_preview(server_url, token, speed, timeout=30, opener=None, addon_versi
         raise SyncError("Could not reach the server: %s" % e.reason) from e
 
 
+# notes-first-audio: the audio endpoint takes at most this many ids per request
+# (the server's own cap); the sync chunks its needed ids into batches of it.
+AUDIO_BATCH = 200
+
+
+def pull_audio(server_url, token, ids, timeout=120, opener=None, addon_version=None, set_id=None, speed=None, force=False):
+    """POST {serverUrl}/api/anki-sync/audio with the bearer token.
+
+    notes-first-audio: the second sync phase. The body carries entry **ids**
+    only — `{"ids": [...], "set"?, "speed"?, "force"?}` — never sentence text:
+    the server resolves the sentence from the user's own glossary. Ids are
+    validated with `sanitize_entry_id` before they are sent (an invalid id never
+    reaches the server), and the batch must hold 1..AUDIO_BATCH valid ids.
+
+    Returns {entry_id: base64} for every response entry that carries audio (a
+    null — synthesis failed, audio disabled, no sentence — is simply absent).
+    Returns None on HTTP 404: a server without the endpoint, so the caller keeps
+    the notes and reports the audio as skipped. 401 maps to TokenInvalidError /
+    TokenExpiredError and 426 to AddonOutdatedError exactly like the pull.
+    """
+    clean = []
+    for raw in ids or []:
+        try:
+            clean.append(sanitize_entry_id(raw))
+        except SyncError:
+            continue
+    if not clean:
+        raise SyncError("No valid entry ids to fetch audio for.")
+    if len(clean) > AUDIO_BATCH:
+        raise SyncError("At most %d entries fit in one audio request." % AUDIO_BATCH)
+    body = {"ids": clean}
+    if set_id is not None:
+        body["set"] = set_id
+    if speed is not None:
+        body["speed"] = float("%g" % speed)
+    if force:
+        body["force"] = True
+    url = server_url.rstrip("/") + "/api/anki-sync/audio"
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    if addon_version:
+        headers["X-LLS-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            payload = json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _raise_for_401(e)
+        if e.code == 404:
+            return None
+        raise _http_sync_error(e) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+    out = {}
+    for entry in payload.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        b64 = entry.get("audioBase64")
+        if not b64 or not isinstance(raw_id, str):
+            continue
+        try:
+            entry_id = sanitize_entry_id(raw_id)
+        except SyncError:
+            continue
+        out[entry_id] = b64
+    return out
+
+
 # --- writing notes into the collection (mw.col API, Anki 2.1.50+) ---
 
 

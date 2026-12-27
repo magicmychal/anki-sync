@@ -794,6 +794,108 @@ class PullTests(unittest.TestCase):
         self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/glossary?offset=10&limit=5")
 
 
+
+class PullAudioTests(unittest.TestCase):
+    """notes-first-audio (add-on task 3): the batched POST that fetches audio for
+    the notes the first phase wrote. Ids only — the add-on never sends sentence
+    text — and the response is {id: base64} for the ids that have audio."""
+
+    class _Res(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _capture(self, payload=None, status=None, headers=None):
+        seen = {}
+
+        def opener(req, timeout=None):
+            seen["method"] = req.get_method()
+            seen["url"] = req.full_url
+            seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+            raw = req.data
+            seen["body"] = json.loads(raw.decode("utf-8")) if raw else None
+            if status is not None:
+                raise urllib.error.HTTPError(req.full_url, status, "err", {}, io.BytesIO(json.dumps(payload or {}).encode()))
+            return self._Res(json.dumps(payload or {}).encode())
+
+        return opener, seen
+
+    def test_pull_audio_posts_a_json_batch_and_maps_the_audio(self):
+        b64 = base64.b64encode(b"\x01\x02").decode()
+        opener, seen = self._capture({"entries": [
+            {"id": "w1", "audioBase64": None},
+            {"id": "w2", "audioBase64": b64},
+        ]})
+        out = sync.pull_audio("https://app.example.com/", "lls_live_secret", ["w1", "w2"],
+                              opener=opener, set_id="s1", speed=1.2, force=True,
+                              addon_version="1.4.0")
+        self.assertEqual(seen["method"], "POST")
+        self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/audio")
+        self.assertEqual(seen["headers"]["authorization"], "Bearer lls_live_secret")
+        self.assertEqual(seen["headers"]["content-type"], "application/json")
+        self.assertEqual(seen["headers"]["x-lls-addon-version"], "1.4.0")
+        self.assertEqual(seen["body"], {"ids": ["w1", "w2"], "set": "s1", "speed": 1.2, "force": True})
+        self.assertEqual(out, {"w2": b64})
+
+    def test_pull_audio_omits_absent_params(self):
+        opener, seen = self._capture({"entries": []})
+        out = sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
+        self.assertEqual(seen["body"], {"ids": ["w1"]})
+        self.assertNotIn("x-lls-addon-version", seen["headers"])
+        self.assertEqual(out, {})
+
+    def test_pull_audio_drops_invalid_ids_before_sending(self):
+        opener, seen = self._capture({"entries": [{"id": "w1", "audioBase64": "QQ=="}]})
+        sync.pull_audio("https://app.example.com", "t", ["w1", "../evil", "ok-id"], opener=opener)
+        self.assertEqual(seen["body"]["ids"], ["w1", "ok-id"])
+
+    def test_pull_audio_ignores_invalid_response_ids(self):
+        opener, _ = self._capture({"entries": [
+            {"id": "../evil", "audioBase64": "QQ=="},
+            {"id": "w1", "audioBase64": "QQ=="},
+            "not-a-dict",
+        ]})
+        out = sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
+        self.assertEqual(out, {"w1": "QQ=="})
+
+    def test_pull_audio_404_means_no_endpoint(self):
+        opener, _ = self._capture(status=404)
+        self.assertIsNone(sync.pull_audio("https://old.example.com", "t", ["w1"], opener=opener))
+
+    def test_pull_audio_maps_auth_and_gate_errors(self):
+        opener, _ = self._capture(status=401)
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull_audio("https://app.example.com", "lls_live_bad", ["w1"], opener=opener)
+        opener, _ = self._capture({"error": {"code": "ANKI_SYNC_ADDON_OUTDATED", "message": "update"}}, status=426)
+        with self.assertRaises(sync.AddonOutdatedError):
+            sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
+
+    def test_pull_audio_unreachable(self):
+        def opener(req, timeout=None):
+            raise urllib.error.URLError("connection refused")
+
+        with self.assertRaises(sync.SyncError) as ctx:
+            sync.pull_audio("https://down.example.com", "t", ["w1"], opener=opener)
+        self.assertIn("Could not reach the server", str(ctx.exception))
+
+    def test_pull_audio_refuses_bad_batches_without_a_request(self):
+        called = []
+
+        def opener(req, timeout=None):
+            called.append(req.full_url)
+            return self._Res(b"{}")
+
+        with self.assertRaises(sync.SyncError):
+            sync.pull_audio("https://app.example.com", "t", [], opener=opener)
+        with self.assertRaises(sync.SyncError):
+            sync.pull_audio("https://app.example.com", "t", ["id-%d" % i for i in range(sync.AUDIO_BATCH + 1)], opener=opener)
+        with self.assertRaises(sync.SyncError):
+            sync.pull_audio("https://app.example.com", "t", ["../evil"], opener=opener)
+        self.assertEqual(called, [])
+
+
 class PullAllTests(unittest.TestCase):
     def _paged_opener(self, n, with_total=True):
         entries_all = [
