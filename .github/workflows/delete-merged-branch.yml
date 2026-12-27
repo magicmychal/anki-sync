@@ -1,0 +1,39 @@
+name: Delete merged branch
+
+on:
+  pull_request:
+    types: [closed]
+
+# Read-only by default; the job below grants only what it needs.
+permissions:
+  contents: read
+
+jobs:
+  delete-branch:
+    # Only merged PRs from branches of this repository (never a fork's branch).
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Delete merged branch
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        # The branch name is attacker-controllable text: pass it through the
+        # environment instead of interpolating it into the script source.
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        with:
+          script: |
+            const ref = `heads/${process.env.HEAD_REF}`;
+            const { data: refs } = await github.rest.git.listMatchingRefs({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              ref
+            });
+            if (refs.length > 0) {
+              await github.rest.git.deleteRef({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref
+              });
+            }

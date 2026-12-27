@@ -1,0 +1,27 @@
+# SDLC hard gate: no code before an approved plan.md.
+#
+# Enforces in Vibe what the skill chain asks for politely: file edits to
+# code paths (__init__.py, sync.py, dialog.py, tests/, tools/, .github/,
+# build.sh, manifest.json, config.json, requirements-dev.txt) are
+# DENIED unless the current git branch is the feature branch (<slug>)
+# whose change folder docs/sdlc/*-<slug>/plan.md literally reads
+# "Status: approved". Everything else (docs/, .vibe/, .claude/, README,
+# CHANGELOG, ...) is always allowed, so intent/spec/plan artifacts can be
+# written at any time. Bug-fix branches (fix/*, hotfix/*) skip the plan
+# requirement, per the AGENTS.md rule for medium-to-critical bug fixes.
+#
+# Escape hatch (visible, not silent): start Vibe with SDLC_GATE=0 to
+# disable the gate for that session.
+#
+# Hook contract: JSON payload on stdin, JSON response on stdout
+# (decision: "deny" + reason). strict = true: a crash denies rather than
+# allows.
+
+[[hooks]]
+name = "sdlc-plan-gate"
+type = "pre_tool"
+match = "re:edit|write_file"
+command = "python3 ./.vibe/hooks/sdlc-gate.py"
+timeout = 30.0
+strict = true
+description = "Deny code-path file edits unless the change's plan.md is approved (SDLC chain)."
