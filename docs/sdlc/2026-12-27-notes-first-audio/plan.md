@@ -4,7 +4,7 @@ Goal: the add-on writes every note first (text-only pull, no TTS) and only then
 fetches audio for the notes that need it, so a sync is fast, interruption-safe
 and a re-sync costs zero TTS.
 
-From: `spec.md` (2026-12-27) · Status: draft
+From: `spec.md` (2026-12-27) · Status: approved
 
 Spec: `docs/sdlc/2026-12-27-notes-first-audio/spec.md` (Status: approved).
 Companion (server, ships first — DONE at `582663cc` in llm-language-stories):
