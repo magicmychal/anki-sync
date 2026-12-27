@@ -226,6 +226,31 @@ Branch: `feature/notes-first-audio-sync` — every task commits here.
 - **Verify**: `.venv/bin/python sync_check.py` (per its README) prints all
   checks green against a throwaway collection. Commit.
 
+## Done vs plan
+
+| Task | Commit | Status |
+|---|---|---|
+| 1 — text-only pull, 200-entry pages, per-entry progress | `b612a92` | done as planned |
+| 2 — `sync_notes` + `sync_audio` writer split | `86efc10` | done; shared `_write_note` extracted from `sync_collection` so the dedup/deck/one-way logic has one implementation |
+| 3 — `pull_audio` batched POST client | `5188a5b` | done as planned (batched POST, not the per-entry GET the spec drafted — the server shipped the batch) |
+| 4 — two-phase `sync_all`, resume, fallback, progress | `804667d` | done as planned |
+| 5 — dialog wiring, phase labels, result note | `b3beacc` | done; the AC9 note lives in `sync.result_message` (unit-testable) rather than in `on_done` |
+| 6 — real-Anki regression for two phases | `c233a67` | done; cases 1–7 green on Anki 26.9.5, and two pre-existing broken cases (stale `German` field, legacy notetype fields) were repaired in the same file |
+
+Deviations from the text of this plan, all deliberate:
+
+- `sync_notes`/`sync_all` default `regenerate_audio` to **False**. The plan had
+  them forward the dialog flag (which `__init__` always passes explicitly); a
+  True default would have re-synthesized every entry on every re-sync and
+  defeated AC4. `sync_collection` keeps its historical True default.
+- The audio phase retries a failed chunk exactly **once** (`_retry_once` = two
+  attempts), matching the existing set-pull retry; a first version retried
+  twice and was caught by real-Anki case 7.
+- The per-deck `"Writing <deck>…"` progress labels are replaced by the two
+  phase labels (AC5); three existing `sync_all` tests were updated accordingly.
+- `ProgressTracker` stays exported and tested but is no longer used by
+  `__init__` (see non-choices).
+
 ## What this could break
 
 - **The inline/fallback path** — `sync_collection` is untouched, but Task 4
