@@ -8,6 +8,8 @@ Requires Anki 2.1.50+ (modern mw.col API). Minimum version pinned in
 manifest.json.
 """
 
+import html
+
 try:
     from aqt import mw
     from aqt.qt import QAction, QDialog, QProgressDialog
@@ -69,7 +71,10 @@ def _progress_callback(label):
     def cb(done, total, phase_label=None):
         def update():
             suffix = " (%d/%d)" % (done, total) if total else ""
-            mw.progress.update(value=done, max=total or 0, label=(phase_label or label) + suffix)
+            # F-1 (CWE-79): phase_label embeds a server-provided deck name.
+            # Qt labels use AutoText which renders HTML — escape before display.
+            safe_label = html.escape(phase_label or label, quote=False)
+            mw.progress.update(value=done, max=total or 0, label=safe_label + suffix)
 
         mw.taskman.run_on_main(update)
 
@@ -139,7 +144,10 @@ def run_with_ui():
                 progress_dialog.setMaximum(max(total, 1))
                 progress_dialog.setValue(min(done, total))
                 suffix = " — %d/%d cards" % (done, total) if total else ""
-                progress_dialog.setLabelText((label or PROGRESS_LABEL) + suffix)
+                # F-1 (CWE-79): label embeds a server-provided deck name.
+                # QProgressDialog's label is a QLabel (AutoText renders HTML) — escape.
+                safe_label = html.escape(label or PROGRESS_LABEL, quote=False)
+                progress_dialog.setLabelText(safe_label + suffix)
         mw.taskman.run_on_main(update)
 
     def close_dialog():
