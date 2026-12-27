@@ -1146,23 +1146,24 @@ def _pull_set_once(col, server_url, token, s, on_progress, timeout, opener, addo
 
 
 def _retry_once(fn):
-    """Run `fn`, retrying a SyncError once. Token errors always propagate.
+    """Run `fn` with ONE extra attempt on a SyncError (two calls at most).
 
     Returns (value, error): error is None on success, the last SyncError when the
-    retry failed too. A bad token fails everything (as in 1.1.0), so it is never
-    swallowed into a per-deck failure.
+    second attempt failed too. Token errors always propagate — a bad token fails
+    everything (as in 1.1.0), so it is never swallowed into a per-deck failure.
     """
     try:
         return fn(), None
     except (TokenInvalidError, TokenExpiredError):
         raise
     except SyncError:
-        try:
-            return fn(), None
-        except (TokenInvalidError, TokenExpiredError):
-            raise
-        except SyncError as e:
-            return None, e
+        pass
+    try:
+        return fn(), None
+    except (TokenInvalidError, TokenExpiredError):
+        raise
+    except SyncError as e:
+        return None, e
 
 
 def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=False, deck_totals=None):
@@ -1270,22 +1271,17 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         item["result"]["audio_written"] = 0
         for start in range(0, len(ids), AUDIO_BATCH):
             chunk = ids[start:start + AUDIO_BATCH]
-            attempt = lambda: pull_audio(
+            audio_map, err = _retry_once(lambda: pull_audio(
                 server_url, token, chunk, timeout=timeout, opener=opener,
                 addon_version=addon_version, set_id=item["set_id"], speed=speed, force=force,
-            )
-            try:
-                audio_map = attempt()
-            except (TokenInvalidError, TokenExpiredError):
-                raise
-            except SyncError:
-                audio_map, err = _retry_once(attempt)
-                if err is not None:
-                    failures.append({"deck": deck_name, "error": str(err)})
-                    item["result"]["skipped_audio"] += len(chunk)
-                    audio_done += len(chunk)
-                    emit(audio_done, audio_total, PHASE_AUDIO)
-                    continue
+            ))
+            if err is not None:
+                # The notes are already in Anki; report the audio and move on.
+                failures.append({"deck": deck_name, "error": str(err)})
+                item["result"]["skipped_audio"] += len(chunk)
+                audio_done += len(chunk)
+                emit(audio_done, audio_total, PHASE_AUDIO)
+                continue
             if audio_map is None:
                 # The server has no audio endpoint (404): the notes stay, the
                 # audio is reported as skipped and the next sync retries it.
