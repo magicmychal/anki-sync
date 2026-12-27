@@ -331,6 +331,11 @@ def result_message(result, speed=None):
         )
 
     footer = "Re-syncs update the same cards; nothing is ever deleted from Anki."
+    # notes-first-audio (AC9): a sync interrupted in the audio phase has all its
+    # notes already; say so, and that running the sync again fetches just the
+    # missing audio — the reassuring half of "audio may still be generating".
+    if sum(int(d.get("skipped_audio") or 0) for d in decks):
+        footer += "<br><br>Some audio is still missing — re-run the sync any time; it only fetches what is missing."
     if len(decks) == 1 and not failures:
         # Single deck: header carries the deck name, body is just the counts.
         d = decks[0]

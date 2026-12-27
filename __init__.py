@@ -159,9 +159,15 @@ def run_with_ui():
         mw.taskman.run_on_main(close)
 
     def task():
-        # Phase 1: fetch counts upfront (fast, no TTS) for a determinate bar.
+        # Counts are still fetched upfront (fast ?count_only=1 pulls, no TTS): they
+        # give the bar an exact total from the first moment and let sync_all report
+        # both phases cumulatively. sync_all itself is the two-phase run — every
+        # note first, then the audio for the notes that still need it — and it
+        # emits (done, total, label) already scaled for the dialog, so no
+        # ProgressTracker wrapping is needed here.
         ver = addon_version()
-        deck_totals = []
+        deck_totals = None
+        grand_total = 0
         try:
             sets = sync.pull_sets(server_url, token, addon_version=ver) or []
         except (sync.TokenInvalidError, sync.TokenExpiredError):
@@ -176,25 +182,21 @@ def run_with_ui():
             global_count = None
 
         if global_count is not None:
-            deck_totals.append(("glossary", global_count))
+            deck_totals = [("glossary", global_count)]
             for s in sets:
                 name = sync.short_deck_name(s.get("deck") or s.get("name") or s.get("id") or "set")
                 deck_totals.append((name, s.get("wordCount", 0)))
             grand_total = sum(t for _, t in deck_totals)
-            create_dialog(grand_total, "Preparing sync…")
-            tracker = sync.ProgressTracker(deck_totals)
-            on_prog = tracker.wrap(update_dialog)
-        else:
-            # Old server without count_only: fall back to indeterminate.
-            create_dialog(0, PROGRESS_LABEL)
-            on_prog = _progress_callback(PROGRESS_LABEL)
+        # Without counts (old server) the bar starts indeterminate and becomes
+        # determinate on the first progress callback, which carries a real total.
+        create_dialog(grand_total, "Preparing sync…")
 
-        # Phase 2: the actual sync.
         return sync.sync_all(
             mw.col, server_url, token,
-            on_progress=on_prog,
+            on_progress=update_dialog,
             addon_version=ver,
             speed=speed, force=force, regenerate_audio=regenerate,
+            deck_totals=deck_totals,
         )
 
     def on_done(future):

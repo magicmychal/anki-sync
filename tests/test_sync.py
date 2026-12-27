@@ -1034,6 +1034,21 @@ class PullAllTests(unittest.TestCase):
 
 
 class ResultMessageTests(unittest.TestCase):
+    def test_result_message_points_at_a_re_run_when_audio_is_missing(self):
+        # notes-first-audio (AC9): an interrupted sync still has all its notes;
+        # the dialog says the missing audio is fetched by simply running it again.
+        missing = {"decks": [{"deck": GLOBAL_DECK, "total": 3, "added": 2, "updated": 1,
+                              "already_present": 0, "skipped_audio": 1, "skipped_invalid": 0}],
+                   "failures": []}
+        msg = sync.result_message(missing)
+        self.assertIn("without audio", msg)
+        self.assertIn("re-run the sync", msg)
+        self.assertIn("nothing is ever deleted", msg)
+        complete = {"decks": [{"deck": GLOBAL_DECK, "total": 3, "added": 0, "updated": 3,
+                               "already_present": 0, "skipped_audio": 0, "skipped_invalid": 0}],
+                    "failures": []}
+        self.assertNotIn("re-run the sync", sync.result_message(complete))
+
     def test_result_message_has_counts_and_restart_note(self):
         result = {"deck": "Language Skill Up::German::2026-11-10", "total": 3,
                   "added": 1, "updated": 2, "already_present": 0, "skipped_audio": 1}
