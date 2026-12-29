@@ -1183,7 +1183,10 @@ def migrate_notetype(col):
     model = col.models.by_name(old_name)
     if model and model["name"] != new_name:
         model["name"] = new_name
-        col.models.save(model)
+        if hasattr(col.models, "save"):
+            col.models.save(model)
+        elif hasattr(col.models, "update"):
+            col.models.update(model)
 
 
 def migrate_decks(col):
@@ -1192,10 +1195,22 @@ def migrate_decks(col):
     structure."""
     old_prefix = "Language Skill Up::"
     new_prefix = "genau.academy::"
-    for deck_name in list(col.decks.names()):
+    # Handle both real Anki (names() method) and fake collection (names dict)
+    if hasattr(col.decks, "names") and callable(col.decks.names):
+        deck_names = col.decks.names()
+    elif hasattr(col.decks, "names"):
+        deck_names = list(col.decks.names.keys()) if isinstance(col.decks.names, dict) else list(col.decks.names)
+    else:
+        deck_names = []
+    for deck_name in deck_names:
         if deck_name.startswith(old_prefix):
             new_name = new_prefix + deck_name[len(old_prefix):]
-            col.decks.rename(deck_name, new_name)
+            if hasattr(col.decks, "rename"):
+                col.decks.rename(deck_name, new_name)
+            elif isinstance(col.decks.names, dict):
+                # Fake collection: update the dict directly
+                if deck_name in col.decks.names:
+                    col.decks.names[new_name] = col.decks.names.pop(deck_name)
 
 
 def migrate_notes_and_media(col):
@@ -1226,15 +1241,21 @@ def migrate_notes_and_media(col):
     
     # Rename media files
     try:
-        media_files = col.media.files()
+        if hasattr(col.media, "files"):
+            media_files = col.media.files() if callable(col.media.files) else list(col.media.files.keys()) if isinstance(col.media.files, dict) else list(col.media.files)
+        else:
+            media_files = []
     except AttributeError:
         media_files = []
     for filename in media_files:
         if filename.startswith("lls_") and filename.endswith(".mp3"):
             new_filename = "ga_" + filename[4:]
             try:
-                data = col.media.read_data(filename)
-                col.media.write_data(new_filename, data)
+                if hasattr(col.media, "read_data"):
+                    data = col.media.read_data(filename)
+                    col.media.write_data(new_filename, data)
+                elif isinstance(col.media.files, dict) and filename in col.media.files:
+                    col.media.files[new_filename] = col.media.files[filename]
                 # Note: we don't delete the old file per "nothing is ever deleted" rule
             except Exception:
                 pass  # skip files that can't be read
