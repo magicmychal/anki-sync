@@ -5,9 +5,9 @@ token (GET /api/anki-sync/glossary) and writes the notes into the collection
 natively via mw.col — no AnkiConnect, no direct SQLite access.
 
 Note-shape parity with the app's .apkg export (src/lib/ankiExport.ts) is the
-point of this module: model "LL Language Stories", the dated deck returned by
+point of this module: model "genau.academy", the dated deck returned by
 the server, the five fields (Word/Translation/SentenceTarget/SentenceTrans/
-Audio), content-based guids, `lls_<id>` tags — so add-on syncs and .apkg
+Audio), content-based guids, `ga_<id>` tags — so add-on syncs and .apkg
 imports dedup against each other. Nothing is ever deleted from Anki.
 
 target-language-beta: the word fields are language-neutral (Word /
@@ -66,15 +66,15 @@ def escape_field(s):
 
 
 # noteGuid: content-based and stable across syncs/exports for the same word.
-# anki-addon-sync-sets: set pulls scope the guid as "lls-set:<set id>" — the
+# anki-addon-sync-sets: set pulls scope the guid as "ga-set:<set id>" — the
 # same scope the server's per-set .apkg export uses — so a word generated for
 # a set (its own sample sentence) is a distinct note from the same word in
 # the global glossary. The no-param global pull keeps the legacy word-only
 # scope, byte-for-byte.
 def note_guid(word, set_id=None):
-    scope = "lls-glossary" if set_id is None else "lls-set:" + set_id
+    scope = "ga-glossary" if set_id is None else "ga-set:" + set_id
     payload = json.dumps([scope, MODEL_ID, word], separators=(",", ":"))
-    return "lls-" + hashlib.sha1(payload.encode("utf-8")).hexdigest()
+    return "ga-" + hashlib.sha1(payload.encode("utf-8")).hexdigest()
 
 
 MODEL_CSS = (
@@ -123,8 +123,8 @@ class InsecureURLError(SyncError):
 
 # --- security hardening (2026-12-27 security map findings F-1/F-2/F-3) ---
 
-# Entry IDs from the server are used in media filenames ("lls_<id>.mp3"),
-# [sound:...] tags, and Anki search queries ("tag:lls_<id>"). A compromised
+# Entry IDs from the server are used in media filenames ("ga_<id>.mp3"),
+# [sound:...] tags, and Anki search queries ("tag:ga_<id>"). A compromised
 # server could send an id containing path separators or HTML — so the id is
 # validated against a strict allowlist before any use. Ids that fail
 # validation are rejected (the entry is skipped, not sanitized silently).
@@ -261,10 +261,10 @@ RESTART_NOTE = (
 
 
 def short_deck_name(deck_name):
-    """Strip the 'Language Skill Up::<Lang>::' prefix — show only the set/date name.
+    """Strip the 'genau.academy::<Lang>::' prefix — show only the set/date name.
 
-    Deck names come from the server as 'Language Skill Up::German::przymiotniki
-    pozytywne' or 'Language Skill Up::German::2026-12-27'. The full path is
+    Deck names come from the server as 'genau.academy::German::przymiotniki
+    pozytywne' or 'genau.academy::German::2026-12-27'. The full path is
     noise in progress labels and result dialogs; the last component is what
     the user recognises.
     """
@@ -296,7 +296,7 @@ def _deck_result_line(d):
 def result_message(result, speed=None):
     """The English text of the sync result dialog (counts + restart note).
 
-    anki-sync-result-ui: deck names are shortened (no 'Language Skill Up::
+    anki-sync-result-ui: deck names are shortened (no 'genau.academy::
     <Lang>::' prefix) and the multi-deck case renders as an HTML <ul> so
     Anki's showInfo shows a scannable bulleted list. Each line shows the
     total word count plus only the notable diffs (new words, missing audio)
@@ -379,7 +379,7 @@ def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, a
     requested page only and always reports the full glossary size as `total`);
     without them the whole glossary comes in one response. `opener` is
     injectable for tests (defaults to urllib.request.urlopen).
-    `addon_version` (when set) is sent as X-LLS-Addon-Version so the server
+    `addon_version` (when set) is sent as X-GA-Addon-Version so the server
     can record which version this device runs.
     `set_id` (anki-addon-sync-sets) scopes the pull to one personal set —
     `?set=<id>`, deck named after the set. Without it the request is exactly
@@ -410,7 +410,7 @@ def pull(server_url, token, timeout=120, opener=None, offset=None, limit=None, a
         url += "?" + "&".join(qs)
     headers = {"Authorization": "Bearer " + token}
     if addon_version:
-        headers["X-LLS-Addon-Version"] = addon_version
+        headers["X-GA-Addon-Version"] = addon_version
     req = urllib.request.Request(url, headers=headers)
     open_fn = opener or urllib.request.urlopen
     try:
@@ -436,7 +436,7 @@ def pull_sets(server_url, token, timeout=120, opener=None, addon_version=None):
     url = server_url.rstrip("/") + "/api/anki-sync/sets"
     headers = {"Authorization": "Bearer " + token}
     if addon_version:
-        headers["X-LLS-Addon-Version"] = addon_version
+        headers["X-GA-Addon-Version"] = addon_version
     req = urllib.request.Request(url, headers=headers)
     open_fn = opener or urllib.request.urlopen
     try:
@@ -467,7 +467,7 @@ def pull_count(server_url, token, timeout=30, opener=None, addon_version=None, s
         url += "&set=" + urllib.parse.quote(set_id, safe="")
     headers = {"Authorization": "Bearer " + token}
     if addon_version:
-        headers["X-LLS-Addon-Version"] = addon_version
+        headers["X-GA-Addon-Version"] = addon_version
     req = urllib.request.Request(url, headers=headers)
     open_fn = opener or urllib.request.urlopen
     try:
@@ -492,7 +492,7 @@ def pull_all(server_url, token, limit=None, on_progress=None, timeout=120, opene
     Returns the merged payload { lang, speed, deck, total, entries } with ALL
     entries. Against a server without paging (no `total` in the response) the
     first response already is the whole glossary and is returned as-is.
-    `addon_version` is forwarded to every page's pull (X-LLS-Addon-Version).
+    `addon_version` is forwarded to every page's pull (X-GA-Addon-Version).
     `speed`/`force` (anki-audio-speed) are forwarded to every page's pull.
     `audio=False` (notes-first-audio) asks every page for text only
     (`?audio=0`) and pages at TEXT_PULL_PAGE_LIMIT (200); an explicit `limit`
@@ -550,7 +550,7 @@ def fetch_preview(server_url, token, speed, timeout=30, opener=None, addon_versi
     url = server_url.rstrip("/") + "/api/anki-sync/preview?speed=" + urllib.parse.quote("%g" % speed, safe="")
     headers = {"Authorization": "Bearer " + token}
     if addon_version:
-        headers["X-LLS-Addon-Version"] = addon_version
+        headers["X-GA-Addon-Version"] = addon_version
     req = urllib.request.Request(url, headers=headers)
     open_fn = opener or urllib.request.urlopen
     try:
@@ -606,7 +606,7 @@ def pull_audio(server_url, token, ids, timeout=120, opener=None, addon_version=N
     url = server_url.rstrip("/") + "/api/anki-sync/audio"
     headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
     if addon_version:
-        headers["X-LLS-Addon-Version"] = addon_version
+        headers["X-GA-Addon-Version"] = addon_version
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
     open_fn = opener or urllib.request.urlopen
     try:
@@ -670,7 +670,7 @@ def save_model(col, model):
 
 
 def ensure_model(col, deck_id=None):
-    """The "LL Language Stories" notetype — same name, fields and templates as
+    """The "genau.academy" notetype — same name, fields and templates as
     the .apkg export. Created when missing (pinned to `deck_id` when given, so
     even notes added through Anki's Add dialog land in the sync deck). An
     EXISTING notetype is upgraded in place (anki-card-front-context): missing
@@ -802,7 +802,7 @@ def move_cards_to_deck(col, note, deck_id):
     is absent) — the deck id passed to add_note is only a fallback. So after
     add/update, explicitly move our own note's cards into the payload deck:
     this is what lands the synced words in the server's dated
-    "Language Skill Up::<Language>::<date>" deck instead of Default, and
+    "genau.academy::<Language>::<date>" deck instead of Default, and
     repairs cards a previous sync misplaced there.
     """
     if hasattr(col, "set_deck"):
@@ -824,13 +824,13 @@ def _write_note(col, entry, entry_id, fields, set_id, deck_id, model, cards_mode
     belongs to a note this sync does not own (.apkg import).
 
     Shared by the inline path (sync_collection) and the notes-first path
-    (sync_notes), so both dedup identically: `lls_<id>` tag first, then the
+    (sync_notes), so both dedup identically: `ga_<id>` tag first, then the
     content guid. `replace_audio=False` leaves an existing note's Audio field
     alone (a new note still takes `fields`, which carries "" in the notes-first
     phase) — nothing is ever deleted.
     """
     guid = note_guid(entry_word(entry) or "", set_id=set_id)
-    tag = "lls_%s" % entry_id
+    tag = "ga_%s" % entry_id
     ours = col.find_notes("tag:%s" % tag)
     if ours:
         note = col.get_note(ours[0])
@@ -862,13 +862,13 @@ def _write_note(col, entry, entry_id, fields, set_id, deck_id, model, cards_mode
 def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audio=True):
     """Write the pulled payload into the collection. Returns the counts.
 
-    Idempotent: re-syncs update existing notes (found by the `lls_<id>` tag)
+    Idempotent: re-syncs update existing notes (found by the `ga_<id>` tag)
     instead of duplicating; notes that predate the sync (same guid but no
-    `lls_` tag, e.g. from a .apkg import) are counted as already present and
+    `ga_` tag, e.g. from a .apkg import) are counted as already present and
     left untouched — never moved. Every note the sync owns (added or updated)
     has its cards set to the payload deck. `on_progress(done, total)` is
     called after each entry. Nothing is ever deleted.
-    `set_id` (anki-addon-sync-sets) scopes the note guid as "lls-set:<id>" so
+    `set_id` (anki-addon-sync-sets) scopes the note guid as "ga-set:<id>" so
     set cards are distinct notes from the same word in the global glossary.
     `regenerate_audio` (anki-audio-speed, default True = historical behavior):
     when False, already-present notes keep their existing Audio field and media
@@ -876,7 +876,7 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
     existing notes still update either way.
     """
     entries = payload.get("entries") or []
-    deck_name = payload.get("deck") or "Language Skill Up"
+    deck_name = payload.get("deck") or "genau.academy"
     # anki-sync-options: the server tells us which card directions to create —
     # "both" (default, old servers don't send it) or "one_way" (only the
     # native → target card, ord 0, for NEW notes; existing cards untouched).
@@ -908,14 +908,14 @@ def sync_collection(col, payload, on_progress=None, set_id=None, regenerate_audi
             if on_progress:
                 on_progress(i + 1, len(entries))
             continue
-        tag = "lls_%s" % entry_id
+        tag = "ga_%s" % entry_id
         ours = col.find_notes("tag:%s" % tag)
         # anki-audio-speed: replace the audio of already-present notes only when
         # "regenerate all audio" is ticked; notes new to Anki always get audio.
         replace_audio = regenerate_audio or not ours
         audio_file = None
         if b64 and replace_audio:
-            audio_file = "lls_%s.mp3" % entry_id
+            audio_file = "ga_%s.mp3" % entry_id
             write_media(col, audio_file, base64.b64decode(b64))
         elif not b64 and (entry_sentence(entry) or "").strip() and replace_audio:
             # The server synthesizes audio only for entries with a sentence;
@@ -944,7 +944,7 @@ def _empty_result(deck_name, total):
 def sync_notes(col, payload, on_progress=None, set_id=None, regenerate_audio=False):
     """Notes-first phase 1: write every note's text, no audio at all.
 
-    Same note shape, guid, `lls_<id>` tag, notetype upgrade, deck move and
+    Same note shape, guid, `ga_<id>` tag, notetype upgrade, deck move and
     card-direction handling as sync_collection (it shares `_write_note`) — the
     only difference is that no media is written and an existing note's Audio
     field is never touched. A new note gets an empty Audio field.
@@ -952,7 +952,7 @@ def sync_notes(col, payload, on_progress=None, set_id=None, regenerate_audio=Fal
     Returns {"result": <counters>, "need_audio": [entry_id, …]} in payload
     order: the ids whose audio the second phase must still fetch — the entry has
     a sample sentence and either "regenerate all audio" was ticked, or the
-    collection does not hold `lls_<id>.mp3` (new note, or an interrupted sync
+    collection does not hold `ga_<id>.mp3` (new note, or an interrupted sync
     that never wrote it). Nothing is ever deleted.
 
     `regenerate_audio` defaults to False here (unlike sync_collection's
@@ -961,7 +961,7 @@ def sync_notes(col, payload, on_progress=None, set_id=None, regenerate_audio=Fal
     that is the whole saving of the change.
     """
     entries = payload.get("entries") or []
-    deck_name = payload.get("deck") or "Language Skill Up"
+    deck_name = payload.get("deck") or "genau.academy"
     cards_mode = payload.get("cards", "both")
     result = _empty_result(deck_name, len(entries))
     need_audio = []
@@ -982,7 +982,7 @@ def sync_notes(col, payload, on_progress=None, set_id=None, regenerate_audio=Fal
         # Only notes this sync owns can be given audio, and only when the server
         # has a sentence to synthesize.
         if note is not None and (entry_sentence(entry) or "").strip():
-            filename = "lls_%s.mp3" % entry_id
+            filename = "ga_%s.mp3" % entry_id
             if regenerate_audio or not _media_has(col, filename):
                 need_audio.append(entry_id)
         if on_progress:
@@ -997,7 +997,7 @@ def sync_audio(col, payload, audio_map, need_audio, on_progress=None):
     server answered null: synthesis failed, audio disabled, no sentence) are
     counted as skipped and the note keeps its empty Audio field — the text is
     already in Anki and the next sync retries. Ids are re-validated, the note is
-    found by its `lls_<id>` tag (never created here), and the media file is
+    found by its `ga_<id>` tag (never created here), and the media file is
     replaced through the media API. Returns {"written": n, "skipped": n}.
     """
     total = len(need_audio)
@@ -1012,7 +1012,7 @@ def sync_audio(col, payload, audio_map, need_audio, on_progress=None):
                 on_progress(i + 1, total)
             continue
         b64 = audio_map.get(entry_id)
-        note_ids = col.find_notes("tag:lls_%s" % entry_id) if b64 else []
+        note_ids = col.find_notes("tag:ga_%s" % entry_id) if b64 else []
         if not b64 or not note_ids:
             skipped += 1
             if on_progress:
@@ -1025,7 +1025,7 @@ def sync_audio(col, payload, audio_map, need_audio, on_progress=None):
             if on_progress:
                 on_progress(i + 1, total)
             continue
-        filename = "lls_%s.mp3" % entry_id
+        filename = "ga_%s.mp3" % entry_id
         write_media(col, filename, data)
         note = col.get_note(note_ids[0])
         note["Audio"] = "[sound:%s]" % filename
@@ -1267,7 +1267,7 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     audio_done = 0
     for item in pending:
         ids = item["need_audio"]
-        deck_name = item["payload"].get("deck") or "Language Skill Up"
+        deck_name = item["payload"].get("deck") or "genau.academy"
         item["result"]["audio_written"] = 0
         for start in range(0, len(ids), AUDIO_BATCH):
             chunk = ids[start:start + AUDIO_BATCH]

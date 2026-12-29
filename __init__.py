@@ -1,8 +1,8 @@
 """genau.academy Sync — Anki add-on (anki-addon-sync).
 
-Adds a "Sync with Language Skill Up" item to Anki's Tools menu. On click it
+Adds a "Sync with genau.academy" item to Anki's Tools menu. On click it
 pulls the user's global glossary from the app server with the bearer token
-from the add-on config (Tools → Add-ons → Language Skill Up Sync → Config →
+from the add-on config (Tools → Add-ons → genau.academy Sync → Config →
 token) and writes the notes into the collection natively. English-only UI.
 Requires Anki 2.1.50+ (modern mw.col API). Minimum version pinned in
 manifest.json.
