@@ -27,8 +27,8 @@ jobs:
       - name: Upload the package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: language-skill-up-sync.ankiaddon
-          path: dist/language-skill-up-sync.ankiaddon
+          name: genau-academy-sync.ankiaddon
+          path: dist/genau-academy-sync.ankiaddon
           retention-days: 30
 
   # Release: on pushes to main, (re)publish the built .ankiaddon as a GitHub
@@ -49,11 +49,11 @@ jobs:
         run: |
           version=$(python3 -c "import json; print(json.load(open('manifest.json'))['human_version'])")
           tag="anki-addon-v${version}"
-          asset="dist/language-skill-up-sync.ankiaddon"
+          asset="dist/genau-academy-sync.ankiaddon"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$asset" --clobber
           else
             gh release create "$tag" "$asset" \
-              --title "Language Skill Up Sync ${version}" \
+              --title "genau.academy Sync ${version}" \
               --notes "Anki add-on package (requires Anki 2.1.50+). Install in Anki: Tools → Add-ons → Install from file. See README.md."
           fi
