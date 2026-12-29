@@ -6,14 +6,14 @@ Anki's own backend (the official `anki` wheel — the same Rust code the Anki
 GUI uses) and asserts the anki-sync-deck-progress + anki-card-front-context
 behaviour:
 
-  1. With the "LL Language Stories" notetype PRE-EXISTING and its templates
+  1. With the "genau.academy" notetype PRE-EXISTING and its templates
      pinned to Default (as Anki's GUI creates it, or an .apkg import whose
-     deck id is absent) — the regression case — every card of every lls_-tagged
-     note still lands in the payload deck `Language Skill Up::German::<date>`
+     deck id is absent) — the regression case — every card of every ga_-tagged
+     note still lands in the payload deck `genau.academy::German::<date>`
      (col.set_deck does the move), not in Default.
   2. A re-sync moves cards that a previous (buggy) sync left in Default into
      the new payload deck.
-  3. .apkg-imported notes (same guid, no lls_ tag) are never moved.
+  3. .apkg-imported notes (same guid, no ga_ tag) are never moved.
   4. on_progress fires once per entry with (done, total).
   5. A notetype created by an OLD release (pre-2026-11-07 templates) is upgraded
      in place on sync: templates match CARD_TEMPLATES (sentence on each front,
@@ -99,7 +99,7 @@ def main() -> None:
 
     tmp = tempfile.mkdtemp(prefix="anki-addon-check-")
     col = Collection(os.path.join(tmp, "collection.anki2"))
-    deck = "Language Skill Up::German::2026-11-10"
+    deck = "genau.academy::German::2026-11-10"
     payload = make_payload(deck, sample_entries())
 
     # --- case 1: pre-existing notetype pinned to Default ---
@@ -113,36 +113,36 @@ def main() -> None:
     if progress != [(1, 2), (2, 2)]:
         fail(f"on_progress calls wrong: {progress}")
     deck_id = col.decks.id(deck)
-    for nid in col.find_notes("tag:lls_*"):
+    for nid in col.find_notes("tag:ga_*"):
         note = col.get_note(nid)
         names = card_deck_names(col, note)
         if any(n != deck for n in names):
             fail(f"note {nid} cards in wrong decks {names} — expected [{deck!r}]")
-    if not os.path.exists(os.path.join(col.media.dir(), "lls_w1.mp3")):
-        fail("media file lls_w1.mp3 missing from the collection media dir")
+    if not os.path.exists(os.path.join(col.media.dir(), "ga_w1.mp3")):
+        fail("media file ga_w1.mp3 missing from the collection media dir")
     print("case 1 ok: cards land in the dated deck even with the model pinned to Default")
 
     # --- case 2: re-sync moves cards left in Default into the new deck ---
-    for nid in col.find_notes("tag:lls_*"):
+    for nid in col.find_notes("tag:ga_*"):
         for card in col.get_note(nid).cards():
             card.did = 1
             col.update_card(card)
-    deck2 = "Language Skill Up::German::2026-11-11"
+    deck2 = "genau.academy::German::2026-11-11"
     result2 = sync.sync_collection(col, make_payload(deck2, sample_entries()))
     if result2["updated"] != 2:
         fail(f"re-sync counts wrong: {result2}")
-    for nid in col.find_notes("tag:lls_*"):
+    for nid in col.find_notes("tag:ga_*"):
         names = card_deck_names(col, col.get_note(nid))
         if any(n != deck2 for n in names):
             fail(f"after re-sync note {nid} cards in wrong decks {names} — expected [{deck2!r}]")
     print("case 2 ok: re-sync moves misplaced cards into the new dated deck")
 
-    # --- case 3: .apkg-imported note (same guid, no lls_ tag) is never moved ---
+    # --- case 3: .apkg-imported note (same guid, no ga_ tag) is never moved ---
     tmp3 = tempfile.mkdtemp(prefix="anki-addon-check-")
     col3 = Collection(os.path.join(tmp3, "collection.anki2"))
     pin_model_to_default(col3, sync)
     imported = col3.new_note(col3.models.by_name(sync.MODEL_NAME))
-    imported.guid = sync.note_guid("der Arzt")  # same guid as w1, no lls_ tag
+    imported.guid = sync.note_guid("der Arzt")  # same guid as w1, no ga_ tag
     # target-language-beta renamed the field: use the current names, not "German".
     imported["Word"] = "der Arzt"
     col3.add_note(imported, 1)  # .apkg import lands in its own deck
@@ -204,7 +204,7 @@ def main() -> None:
     # --- case 6: notes-first-audio — notes first, then audio ---
     tmp6 = tempfile.mkdtemp(prefix="anki-addon-check-")
     col6 = Collection(os.path.join(tmp6, "collection.anki2"))
-    deck6 = "Language Skill Up::German::2026-12-27"
+    deck6 = "genau.academy::German::2026-12-27"
     entries6 = [
         {"id": "n1", "word": "der Arzt", "translation": "doctor",
          "sentenceTarget": "Ich gehe zum Arzt.", "sentenceTrans": "I go to the doctor.",
@@ -233,7 +233,7 @@ def main() -> None:
                 fail("the notes phase must ask for text only (?audio=0 in %r)" % url)
             return FakeRes(json.dumps(make_payload(deck6, entries6)).encode())
         if "/api/anki-sync/audio" in url:
-            notes_at_audio.append(len(col6.find_notes("tag:lls_*")))
+            notes_at_audio.append(len(col6.find_notes("tag:ga_*")))
             body = json.loads(req.data.decode())
             audio_calls.append(body)
             if audio_failures[0]:
@@ -250,14 +250,14 @@ def main() -> None:
         fail("audio was requested before every note existed: %r" % (notes_at_audio,))
     if len(audio_calls) != 1 or sorted(audio_calls[0]["ids"]) != ["n1", "n2"]:
         fail("audio batches wrong: %r" % (audio_calls,))
-    if len(col6.find_notes("tag:lls_*")) != 2:
+    if len(col6.find_notes("tag:ga_*")) != 2:
         fail("expected two notes after the sync")
     for eid in ("n1", "n2"):
-        path = os.path.join(col6.media.dir(), "lls_%s.mp3" % eid)
+        path = os.path.join(col6.media.dir(), "ga_%s.mp3" % eid)
         if not os.path.exists(path):
-            fail("media file lls_%s.mp3 missing from the collection media dir" % eid)
-    note6 = col6.get_note(col6.find_notes("tag:lls_n1")[0])
-    if note6["Audio"] != "[sound:lls_n1.mp3]":
+            fail("media file ga_%s.mp3 missing from the collection media dir" % eid)
+    note6 = col6.get_note(col6.find_notes("tag:ga_n1")[0])
+    if note6["Audio"] != "[sound:ga_n1.mp3]":
         fail("audio field not set: %r" % note6["Audio"])
 
     # an unchanged re-sync asks for no audio at all
@@ -266,7 +266,7 @@ def main() -> None:
     sync.sync_all(col6, "https://app.example.com", "t", opener=two_phase_opener)
     if audio_calls:
         fail("an unchanged re-sync requested audio: %r" % (audio_calls,))
-    if len(col6.find_notes("tag:lls_*")) != 2:
+    if len(col6.find_notes("tag:ga_*")) != 2:
         fail("the re-sync duplicated notes")
     print("case 6 ok: notes land before any audio, and a re-sync requests none")
 
@@ -277,19 +277,19 @@ def main() -> None:
     audio_calls.clear()
     notes_at_audio.clear()
     result7 = sync.sync_all(col7, "https://app.example.com", "t", opener=two_phase_opener)
-    if len(col7.find_notes("tag:lls_*")) != 2:
-        fail("an interrupted audio phase lost notes: %d found" % len(col7.find_notes("tag:lls_*")))
+    if len(col7.find_notes("tag:ga_*")) != 2:
+        fail("an interrupted audio phase lost notes: %d found" % len(col7.find_notes("tag:ga_*")))
     if not result7["failures"]:
         fail("an interrupted audio phase should report a failure")
-    if os.path.exists(os.path.join(col7.media.dir(), "lls_n1.mp3")):
+    if os.path.exists(os.path.join(col7.media.dir(), "ga_n1.mp3")):
         fail("no media should have been written by the failed audio phase")
     audio_calls.clear()
     sync.sync_all(col7, "https://app.example.com", "t", opener=two_phase_opener)
     if len(audio_calls) != 1 or sorted(audio_calls[0]["ids"]) != ["n1", "n2"]:
         fail("the resume should fetch exactly the missing audio: %r" % (audio_calls,))
-    if len(col7.find_notes("tag:lls_*")) != 2:
+    if len(col7.find_notes("tag:ga_*")) != 2:
         fail("the resume duplicated notes")
-    if not os.path.exists(os.path.join(col7.media.dir(), "lls_n1.mp3")):
+    if not os.path.exists(os.path.join(col7.media.dir(), "ga_n1.mp3")):
         fail("the resume did not write the missing media")
     print("case 7 ok: an interrupted audio phase leaves the notes and the next run resumes")
 

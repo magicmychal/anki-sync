@@ -3,8 +3,8 @@
 Run with `python3 -m pytest anki-addon/tests` (or `python3 -m unittest`).
 The assertions port the old server-side push tests (test/ankiConnect.test.ts,
 removed with the server-side sync): same note shape as the .apkg export —
-deck from the payload, model "LL Language Stories", five fields, content-based
-guids, lls_<id> tags, lls_<id>.mp3 media — plus add/update/already-present
+deck from the payload, model "genau.academy", five fields, content-based
+guids, ga_<id> tags, ga_<id>.mp3 media — plus add/update/already-present
 accounting and the 401 token mapping.
 """
 
@@ -68,7 +68,7 @@ class ManifestTests(unittest.TestCase):
 
     def test_built_ankiaddon_has_manifest_and_init_at_zip_root(self):
         subprocess.run(["bash", os.path.join(ADDON_DIR, "build.sh")], check=True, capture_output=True)
-        pkg = os.path.join(ADDON_DIR, "dist", "language-skill-up-sync.ankiaddon")
+        pkg = os.path.join(ADDON_DIR, "dist", "genau-academy-sync.ankiaddon")
         self.assertTrue(os.path.exists(pkg))
         with zipfile.ZipFile(pkg) as z:
             names = set(z.namelist())
@@ -78,7 +78,7 @@ class ManifestTests(unittest.TestCase):
             self.assertIn("sync.py", names)
             self.assertIn("dialog.py", names)  # anki-audio-speed: the options dialog ships too
             manifest = json.loads(z.read("manifest.json").decode())
-        self.assertEqual(manifest["package"], "language_skill_up_sync")
+        self.assertEqual(manifest["package"], "genau_academy_sync")
 
 
 
@@ -107,7 +107,7 @@ def make_payload(entries=None):
     return {
         "lang": "en",
         "speed": 1.0,
-        "deck": "Language Skill Up::German::2026-11-09",
+        "deck": "genau.academy::German::2026-11-09",
         "entries": make_entries() if entries is None else entries,
     }
 
@@ -265,11 +265,11 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(result["updated"], 0)
         self.assertEqual(result["already_present"], 0)
         self.assertEqual(result["skipped_audio"], 0)
-        self.assertEqual(result["deck"], "Language Skill Up::German::2026-11-09")
+        self.assertEqual(result["deck"], "genau.academy::German::2026-11-09")
         # Deck created with the server-returned dated name.
-        self.assertIn("Language Skill Up::German::2026-11-09", col.decks.names)
+        self.assertIn("genau.academy::German::2026-11-09", col.decks.names)
         # Model ensured with the export's name, five fields, two templates.
-        model = col.models.by_name("LL Language Stories")
+        model = col.models.by_name("genau.academy")
         self.assertIsNotNone(model)
         self.assertEqual([f["name"] for f in model["flds"]], sync.FIELD_NAMES)
         self.assertEqual(len(model["tmpls"]), 2)
@@ -283,23 +283,23 @@ class SyncCoreTests(unittest.TestCase):
                 self.assertNotIn("{{Audio}}", tmpl["qfmt"], "audio must be only on the answer side")
             self.assertIn("{{Audio}}", tmpl["afmt"])
         # Note fields: five fields with escaping, the per-entry tag, the guid.
-        w1 = next(n for n in col.notes if "lls_w1" in n.tags)
+        w1 = next(n for n in col.notes if "ga_w1" in n.tags)
         fields = dict(zip(sync.FIELD_NAMES, w1.fields))
         self.assertEqual(fields["Word"], "der Arzt")
         self.assertEqual(fields["Translation"], "doctor")
         self.assertEqual(fields["SentenceTarget"], "Ich gehe zum Arzt.")
         self.assertEqual(fields["SentenceTrans"], "I go to the doctor.")
-        self.assertEqual(fields["Audio"], "[sound:lls_w1.mp3]")
-        self.assertEqual(w1.tags, ["lls_w1"])
+        self.assertEqual(fields["Audio"], "[sound:ga_w1.mp3]")
+        self.assertEqual(w1.tags, ["ga_w1"])
         self.assertEqual(w1.guid, sync.note_guid("der Arzt"))
-        # guid parity formula: lls- + sha1 of the export's JSON payload.
-        expected = "lls-" + hashlib.sha1(
-            json.dumps(["lls-glossary", 1700000000001, "der Arzt"], separators=(",", ":")).encode()
+        # guid parity formula: ga- + sha1 of the export's JSON payload.
+        expected = "ga-" + hashlib.sha1(
+            json.dumps(["ga-glossary", 1700000000001, "der Arzt"], separators=(",", ":")).encode()
         ).hexdigest()
         self.assertEqual(w1.guid, expected)
         # Audio stored under the export's media name; w2 (no sentence) has none.
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")
-        w2 = next(n for n in col.notes if "lls_w2" in n.tags)
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x01\x02\x03\x04")
+        w2 = next(n for n in col.notes if "ga_w2" in n.tags)
         self.assertEqual(dict(zip(sync.FIELD_NAMES, w2.fields))["Audio"], "")
 
     def test_escape_field(self):
@@ -332,7 +332,7 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(fields["Translation"], self.EVIL_ESCAPED)
         self.assertEqual(fields["SentenceTarget"], "Ich " + self.EVIL_ESCAPED + ".<br>Zwei")
         self.assertEqual(fields["SentenceTrans"], self.EVIL_ESCAPED)
-        self.assertEqual(fields["Audio"], "[sound:lls_w1.mp3]")
+        self.assertEqual(fields["Audio"], "[sound:ga_w1.mp3]")
 
     def test_resync_updates_instead_of_duplicating(self):
         col = FakeCollection()
@@ -344,19 +344,19 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(result["added"], 0)
         self.assertEqual(result["updated"], 2)
         self.assertEqual(len(col.notes), 2)  # no duplicates
-        w1 = next(n for n in col.notes if "lls_w1" in n.tags)
+        w1 = next(n for n in col.notes if "ga_w1" in n.tags)
         self.assertEqual(dict(zip(sync.FIELD_NAMES, w1.fields))["SentenceTrans"], "I am going to the doctor.")
         self.assertTrue(getattr(w1, "updated", False))
 
     def test_apkg_imported_note_counts_as_already_present_and_is_untouched(self):
         col = FakeCollection()
-        # Simulate a note imported earlier via .apkg: same guid, no lls_ tag.
+        # Simulate a note imported earlier via .apkg: same guid, no ga_ tag.
         # (The model exists because the .apkg import created it.)
-        model = col.models.new("LL Language Stories")
+        model = col.models.new("genau.academy")
         for name in sync.FIELD_NAMES:
             col.models.add_field(model, col.models.new_field(name))
         col.models.add_dict(model)
-        imported = FakeNote(col.models.by_name("LL Language Stories"))
+        imported = FakeNote(col.models.by_name("genau.academy"))
         imported.guid = sync.note_guid("der Arzt")
         imported.fields[0] = "der Arzt"
         col.add_note(imported, 1)
@@ -364,7 +364,7 @@ class SyncCoreTests(unittest.TestCase):
         self.assertEqual(result["already_present"], 1)
         self.assertEqual(result["added"], 1)  # only w2 is new
         self.assertEqual(result["updated"], 0)
-        self.assertNotIn("lls_w1", imported.tags)  # never claimed
+        self.assertNotIn("ga_w1", imported.tags)  # never claimed
         self.assertEqual(len(col.notes), 2)  # nothing duplicated
 
     def test_missing_audio_is_counted_but_the_note_lands(self):
@@ -375,17 +375,17 @@ class SyncCoreTests(unittest.TestCase):
         result = sync.sync_collection(col, make_payload(entries))
         self.assertEqual(result["added"], 2)
         self.assertEqual(result["skipped_audio"], 1)
-        w1 = next(n for n in col.notes if "lls_w1" in n.tags)
+        w1 = next(n for n in col.notes if "ga_w1" in n.tags)
         self.assertEqual(dict(zip(sync.FIELD_NAMES, w1.fields))["Audio"], "")
-        self.assertNotIn("lls_w1.mp3", col.media.files)
+        self.assertNotIn("ga_w1.mp3", col.media.files)
 
     def test_empty_glossary_creates_no_deck(self):
         col = FakeCollection()
         result = sync.sync_collection(col, make_payload([]))
         self.assertEqual(result["total"], 0)
-        self.assertEqual(result["deck"], "Language Skill Up::German::2026-11-09")
+        self.assertEqual(result["deck"], "genau.academy::German::2026-11-09")
         self.assertEqual(col.decks.names, {})  # no deck created
-        self.assertIsNone(col.models.by_name("LL Language Stories"))  # no model either
+        self.assertIsNone(col.models.by_name("genau.academy"))  # no model either
 
 
     # --- anki-card-front-context: existing notetypes are upgraded in place ---
@@ -399,7 +399,7 @@ class SyncCoreTests(unittest.TestCase):
 
     def _old_model(self, col, field_names=None):
         # A notetype as the pre-2026-11-07 releases created it.
-        model = col.models.new("LL Language Stories")
+        model = col.models.new("genau.academy")
         for name in (field_names if field_names is not None else sync.FIELD_NAMES):
             col.models.add_field(model, col.models.new_field(name))
         for tmpl in self.OLD_TEMPLATES:
@@ -409,13 +409,13 @@ class SyncCoreTests(unittest.TestCase):
             col.models.add_template(model, t)
         model["css"] = "old css"
         col.models.add_dict(model)
-        return col.models.by_name("LL Language Stories")
+        return col.models.by_name("genau.academy")
 
     def test_existing_old_notetype_is_upgraded_to_current_templates(self):
         col = FakeCollection()
         self._old_model(col)
         sync.sync_collection(col, make_payload())
-        model = col.models.by_name("LL Language Stories")
+        model = col.models.by_name("genau.academy")
         for want, got in zip(sync.CARD_TEMPLATES, model["tmpls"]):
             self.assertEqual(got["qfmt"], want["Front"])
             self.assertEqual(got["afmt"], want["Back"])
@@ -425,11 +425,11 @@ class SyncCoreTests(unittest.TestCase):
     def test_upgrade_adds_missing_fields_and_keeps_extra_ones(self):
         col = FakeCollection()
         self._old_model(col, field_names=["German", "Translation", "Audio"])  # missing the sentence fields
-        model = col.models.by_name("LL Language Stories")
+        model = col.models.by_name("genau.academy")
         col.models.add_field(model, col.models.new_field("MyCustomField"))
         col.models.update_dict(model)
         sync.sync_collection(col, make_payload())
-        names = [f["name"] for f in col.models.by_name("LL Language Stories")["flds"]]
+        names = [f["name"] for f in col.models.by_name("genau.academy")["flds"]]
         for name in sync.FIELD_NAMES:
             self.assertIn(name, names)
         self.assertIn("MyCustomField", names)  # user-added field survives
@@ -448,7 +448,7 @@ class SyncCoreTests(unittest.TestCase):
         # A notetype exactly as the pre-rename add-on/.apkg created it.
         self._old_model(col, field_names=["German", "Translation", "SentenceDe", "SentenceTrans", "Audio"])
         sync.sync_collection(col, make_payload())
-        model = col.models.by_name("LL Language Stories")
+        model = col.models.by_name("genau.academy")
         names = [f["name"] for f in model["flds"]]
         self.assertEqual(names, ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"])
         self.assertNotIn("German", names)
@@ -459,7 +459,7 @@ class SyncCoreTests(unittest.TestCase):
             self.assertEqual(got["qfmt"], want["Front"])
             self.assertEqual(got["afmt"], want["Back"])
         # Notes sync into the renamed fields (same ords — no data movement).
-        w1 = next(n for n in col.notes if "lls_w1" in n.tags)
+        w1 = next(n for n in col.notes if "ga_w1" in n.tags)
         fields = dict(zip(names, w1.fields))
         self.assertEqual(fields["Word"], "der Arzt")
         self.assertEqual(fields["SentenceTarget"], "Ich gehe zum Arzt.")
@@ -474,7 +474,7 @@ class SyncCoreTests(unittest.TestCase):
         ]
         result = sync.sync_collection(col, make_payload(entries))
         self.assertEqual(result["added"], 1)
-        w9 = next(n for n in col.notes if "lls_w9" in n.tags)
+        w9 = next(n for n in col.notes if "ga_w9" in n.tags)
         fields = dict(zip(sync.FIELD_NAMES, w9.fields))
         self.assertEqual(fields["Word"], "il conto")
         self.assertEqual(fields["SentenceTarget"], "Il conto è salato.")
@@ -483,7 +483,7 @@ class SyncCoreTests(unittest.TestCase):
     def _pin_model_to_default(self, col):
         # A notetype that already exists with its templates pinned to Default
         # (as Anki's own GUI creates it, or an .apkg import with an absent deck).
-        model = col.models.new("LL Language Stories")
+        model = col.models.new("genau.academy")
         for name in sync.FIELD_NAMES:
             col.models.add_field(model, col.models.new_field(name))
         for tmpl in sync.CARD_TEMPLATES:
@@ -503,7 +503,7 @@ class SyncCoreTests(unittest.TestCase):
         self._pin_model_to_default(col)
         result = sync.sync_collection(col, make_payload())
         self.assertEqual(result["added"], 2)
-        deck_id = col.decks.names["Language Skill Up::German::2026-11-09"]
+        deck_id = col.decks.names["genau.academy::German::2026-11-09"]
         for note in col.notes:
             self.assertTrue(note._cards)
             for card in note.cards():
@@ -519,7 +519,7 @@ class SyncCoreTests(unittest.TestCase):
                 card.did = 1
         result = sync.sync_collection(col, make_payload())
         self.assertEqual(result["updated"], 2)
-        deck_id = col.decks.names["Language Skill Up::German::2026-11-09"]
+        deck_id = col.decks.names["genau.academy::German::2026-11-09"]
         for note in col.notes:
             for card in note.cards():
                 self.assertEqual(card.did, deck_id)
@@ -527,8 +527,8 @@ class SyncCoreTests(unittest.TestCase):
     def test_model_created_by_sync_is_pinned_to_the_payload_deck(self):
         col = FakeCollection()
         sync.sync_collection(col, make_payload())
-        deck_id = col.decks.names["Language Skill Up::German::2026-11-09"]
-        model = col.models.by_name("LL Language Stories")
+        deck_id = col.decks.names["genau.academy::German::2026-11-09"]
+        model = col.models.by_name("genau.academy")
         self.assertEqual(model["did"], deck_id)
         for tmpl in model["tmpls"]:
             self.assertEqual(tmpl["did"], deck_id)
@@ -536,7 +536,7 @@ class SyncCoreTests(unittest.TestCase):
     def test_apkg_imported_note_is_never_moved(self):
         col = FakeCollection()
         self._pin_model_to_default(col)
-        imported = FakeNote(col.models.by_name("LL Language Stories"))
+        imported = FakeNote(col.models.by_name("genau.academy"))
         imported.guid = sync.note_guid("der Arzt")
         imported.fields[0] = "der Arzt"
         col.add_note(imported, 1)
@@ -561,7 +561,7 @@ class SyncCoreTests(unittest.TestCase):
 
             def scalar(self, sql, *args):
                 self.queries.append((sql, args))
-                return 42 if args[0] == "lls-known" else None
+                return 42 if args[0] == "ga-known" else None
 
         class ColWithDb(FakeCollection):
             def __init__(self):
@@ -569,11 +569,11 @@ class SyncCoreTests(unittest.TestCase):
                 self.db = FakeDb()
 
         col = ColWithDb()
-        self.assertEqual(sync.find_note_ids_by_guid(col, "lls-known"), [42])
-        self.assertEqual(sync.find_note_ids_by_guid(col, "lls-other"), [])
+        self.assertEqual(sync.find_note_ids_by_guid(col, "ga-known"), [42])
+        self.assertEqual(sync.find_note_ids_by_guid(col, "ga-other"), [])
         self.assertEqual(col.db.queries[0][0], "SELECT id FROM notes WHERE guid = ?")
         # without a db (the plain fake), the search fallback is used
-        self.assertEqual(sync.find_note_ids_by_guid(FakeCollection(), "lls-x"), [])
+        self.assertEqual(sync.find_note_ids_by_guid(FakeCollection(), "ga-x"), [])
 
 
 
@@ -610,11 +610,11 @@ class NotesFirstWriteTests(unittest.TestCase):
         sync.sync_notes(col, make_payload())
         payload = make_payload()
         sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x01\x02\x03\x04").decode()}, ["w1"])
-        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        self.assertEqual(col.notes[0].fields[4], "[sound:ga_w1.mp3]")
         out = sync.sync_notes(col, payload)
         self.assertEqual(len(col.notes), 2)  # no duplicate
         self.assertEqual(out["result"]["updated"], 2)
-        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
+        self.assertEqual(col.notes[0].fields[4], "[sound:ga_w1.mp3]")
         # everything has audio now, so nothing is requested again
         self.assertEqual(out["need_audio"], [])
         # …unless the user ticked "regenerate all audio"
@@ -625,11 +625,11 @@ class NotesFirstWriteTests(unittest.TestCase):
         col = FakeCollection()
         sync.sync_notes(col, make_payload())
         # the sync "dies" before any audio arrived; the note exists, no media
-        self.assertFalse(col.media.have("lls_w1.mp3"))
+        self.assertFalse(col.media.have("ga_w1.mp3"))
         out = sync.sync_notes(col, make_payload())
         self.assertEqual(out["need_audio"], ["w1"])
         # media written but field lost (a half-finished audio write) → still needed
-        col.media.write_data("lls_w1.mp3", b"\x01")
+        col.media.write_data("ga_w1.mp3", b"\x01")
         out2 = sync.sync_notes(col, make_payload())
         self.assertEqual(out2["need_audio"], [])
 
@@ -659,8 +659,8 @@ class NotesFirstWriteTests(unittest.TestCase):
         out = sync.sync_audio(col, payload, {"w1": b64}, ["w1"],
                               on_progress=lambda d, t: calls.append((d, t)))
         self.assertEqual(out, {"written": 1, "skipped": 0})
-        self.assertEqual(col.notes[0].fields[4], "[sound:lls_w1.mp3]")
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")
+        self.assertEqual(col.notes[0].fields[4], "[sound:ga_w1.mp3]")
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x01\x02\x03\x04")
         self.assertTrue(getattr(col.notes[0], "updated", False))
         self.assertEqual(calls, [(1, 1)])
 
@@ -680,8 +680,8 @@ class NotesFirstWriteTests(unittest.TestCase):
         sync.sync_notes(col, payload)
         sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x01").decode()}, ["w1"])
         sync.sync_audio(col, payload, {"w1": base64.b64encode(b"\x02").decode()}, ["w1"])
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x02")
-        self.assertIn("lls_w1.mp3", col.media.trashed)
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x02")
+        self.assertIn("ga_w1.mp3", col.media.trashed)
 
 
 class PullTests(unittest.TestCase):
@@ -700,10 +700,10 @@ class PullTests(unittest.TestCase):
             seen["url"] = req.full_url
             return FakeRes(json.dumps(make_payload()).encode())
 
-        payload = sync.pull("https://app.example.com/", "lls_live_secret", opener=opener)
+        payload = sync.pull("https://app.example.com/", "ga_live_secret", opener=opener)
         self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/glossary")
-        self.assertEqual(seen["auth"], "Bearer lls_live_secret")
-        self.assertEqual(payload["deck"], "Language Skill Up::German::2026-11-09")
+        self.assertEqual(seen["auth"], "Bearer ga_live_secret")
+        self.assertEqual(payload["deck"], "genau.academy::German::2026-11-09")
         self.assertEqual(len(payload["entries"]), 2)
 
     def test_pull_401_maps_to_token_invalid(self):
@@ -713,7 +713,7 @@ class PullTests(unittest.TestCase):
             )
 
         with self.assertRaises(sync.TokenInvalidError) as ctx:
-            sync.pull("https://app.example.com", "lls_live_revoked", opener=opener)
+            sync.pull("https://app.example.com", "ga_live_revoked", opener=opener)
         self.assertIn("generate a new one in Settings", str(ctx.exception))
 
     def test_pull_other_http_error_is_a_sync_error(self):
@@ -721,7 +721,7 @@ class PullTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, io.BytesIO(b"x"))
 
         with self.assertRaises(sync.SyncError) as ctx:
-            sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+            sync.pull("https://app.example.com", "ga_live_x", opener=opener)
         self.assertIn("HTTP 500", str(ctx.exception))
 
     def test_pull_426_with_outdated_code_raises_addon_outdated_with_server_message(self):
@@ -735,7 +735,7 @@ class PullTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 426, "Upgrade Required", {}, io.BytesIO(body))
 
         with self.assertRaises(sync.AddonOutdatedError) as ctx:
-            sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+            sync.pull("https://app.example.com", "ga_live_x", opener=opener)
         self.assertIsInstance(ctx.exception, sync.SyncError)
         self.assertIn("Update the add-on to 1.2.0 first.", str(ctx.exception))
 
@@ -744,7 +744,7 @@ class PullTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 426, "Upgrade Required", {}, io.BytesIO(b"<html>"))
 
         with self.assertRaises(sync.AddonOutdatedError) as ctx:
-            sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+            sync.pull("https://app.example.com", "ga_live_x", opener=opener)
         self.assertIn("outdated", str(ctx.exception))
 
     def test_pull_outdated_code_wins_on_any_status(self):
@@ -755,7 +755,7 @@ class PullTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 409, "Conflict", {}, io.BytesIO(body))
 
         with self.assertRaises(sync.AddonOutdatedError):
-            sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+            sync.pull("https://app.example.com", "ga_live_x", opener=opener)
 
     def test_pull_other_error_code_in_body_stays_a_plain_http_error(self):
         body = json.dumps({"error": {"code": "SHARED_BUDGET_EXCEEDED", "message": "budget"}}).encode()
@@ -764,7 +764,7 @@ class PullTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
 
         with self.assertRaises(sync.SyncError) as ctx:
-            sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+            sync.pull("https://app.example.com", "ga_live_x", opener=opener)
         self.assertNotIsInstance(ctx.exception, sync.AddonOutdatedError)
         self.assertIn("HTTP 429", str(ctx.exception))
 
@@ -773,7 +773,7 @@ class PullTests(unittest.TestCase):
             raise urllib.error.URLError("connection refused")
 
         with self.assertRaises(sync.SyncError) as ctx:
-            sync.pull("https://down.example.com", "lls_live_x", opener=opener)
+            sync.pull("https://down.example.com", "ga_live_x", opener=opener)
         self.assertIn("Could not reach the server", str(ctx.exception))
 
     def test_pull_sends_offset_and_limit(self):
@@ -828,14 +828,14 @@ class PullAudioTests(unittest.TestCase):
             {"id": "w1", "audioBase64": None},
             {"id": "w2", "audioBase64": b64},
         ]})
-        out = sync.pull_audio("https://app.example.com/", "lls_live_secret", ["w1", "w2"],
+        out = sync.pull_audio("https://app.example.com/", "ga_live_secret", ["w1", "w2"],
                               opener=opener, set_id="s1", speed=1.2, force=True,
                               addon_version="1.4.0")
         self.assertEqual(seen["method"], "POST")
         self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/audio")
-        self.assertEqual(seen["headers"]["authorization"], "Bearer lls_live_secret")
+        self.assertEqual(seen["headers"]["authorization"], "Bearer ga_live_secret")
         self.assertEqual(seen["headers"]["content-type"], "application/json")
-        self.assertEqual(seen["headers"]["x-lls-addon-version"], "1.4.0")
+        self.assertEqual(seen["headers"]["x-ga-addon-version"], "1.4.0")
         self.assertEqual(seen["body"], {"ids": ["w1", "w2"], "set": "s1", "speed": 1.2, "force": True})
         self.assertEqual(out, {"w2": b64})
 
@@ -843,7 +843,7 @@ class PullAudioTests(unittest.TestCase):
         opener, seen = self._capture({"entries": []})
         out = sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
         self.assertEqual(seen["body"], {"ids": ["w1"]})
-        self.assertNotIn("x-lls-addon-version", seen["headers"])
+        self.assertNotIn("x-ga-addon-version", seen["headers"])
         self.assertEqual(out, {})
 
     def test_pull_audio_drops_invalid_ids_before_sending(self):
@@ -867,7 +867,7 @@ class PullAudioTests(unittest.TestCase):
     def test_pull_audio_maps_auth_and_gate_errors(self):
         opener, _ = self._capture(status=401)
         with self.assertRaises(sync.TokenInvalidError):
-            sync.pull_audio("https://app.example.com", "lls_live_bad", ["w1"], opener=opener)
+            sync.pull_audio("https://app.example.com", "ga_live_bad", ["w1"], opener=opener)
         opener, _ = self._capture({"error": {"code": "ANKI_SYNC_ADDON_OUTDATED", "message": "update"}}, status=426)
         with self.assertRaises(sync.AddonOutdatedError):
             sync.pull_audio("https://app.example.com", "t", ["w1"], opener=opener)
@@ -923,7 +923,7 @@ class PullAllTests(unittest.TestCase):
                 offset = int(q.get("offset", ["0"])[0])
                 limit = int(q.get("limit", ["50"])[0])
                 page = entries_all[offset:offset + limit]
-            body = {"lang": "en", "speed": 1.0, "deck": "Language Skill Up::German::2026-11-10",
+            body = {"lang": "en", "speed": 1.0, "deck": "genau.academy::German::2026-11-10",
                     "entries": page}
             if with_total:
                 body["total"] = n
@@ -938,7 +938,7 @@ class PullAllTests(unittest.TestCase):
                                 on_progress=lambda d, t: calls.append((d, t)), opener=opener)
         self.assertEqual([e["id"] for e in payload["entries"]], [e["id"] for e in entries_all])
         self.assertEqual(payload["total"], 5)
-        self.assertEqual(payload["deck"], "Language Skill Up::German::2026-11-10")
+        self.assertEqual(payload["deck"], "genau.academy::German::2026-11-10")
         # notes-first-audio: progress fires per entry, not per page.
         self.assertEqual(calls, [(1, 5), (2, 5), (3, 5), (4, 5), (5, 5)])
         self.assertEqual(len(urls), 3)
@@ -1017,7 +1017,7 @@ class PullAllTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
 
         with self.assertRaises(sync.TokenInvalidError):
-            sync.pull_all("https://app.example.com", "lls_live_bad", opener=opener)
+            sync.pull_all("https://app.example.com", "ga_live_bad", opener=opener)
 
     def test_pull_all_propagates_outdated_error_after_first_page_only(self):
         # anki-sync-version-gate: a refused first page must not trigger more pages.
@@ -1050,12 +1050,12 @@ class ResultMessageTests(unittest.TestCase):
         self.assertNotIn("re-run the sync", sync.result_message(complete))
 
     def test_result_message_has_counts_and_restart_note(self):
-        result = {"deck": "Language Skill Up::German::2026-11-10", "total": 3,
+        result = {"deck": "genau.academy::German::2026-11-10", "total": 3,
                   "added": 1, "updated": 2, "already_present": 0, "skipped_audio": 1}
         msg = sync.result_message(result)
         # anki-sync-result-ui: short deck name, concise diff, no verbose breakdown
         self.assertIn("2026-11-10", msg)
-        self.assertNotIn("Language Skill Up::German::", msg)
+        self.assertNotIn("genau.academy::German::", msg)
         self.assertIn("3 words", msg)
         self.assertIn("1 new", msg)
         self.assertIn("1 without audio", msg)
@@ -1067,9 +1067,9 @@ class ResultMessageTests(unittest.TestCase):
     def test_result_message_multi_deck_uses_html_list(self):
         result = {
             "decks": [
-                {"deck": "Language Skill Up::German::2026-11-10", "total": 3,
+                {"deck": "genau.academy::German::2026-11-10", "total": 3,
                  "added": 1, "updated": 2, "already_present": 0, "skipped_audio": 1},
-                {"deck": "Language Skill Up::German::Travel", "total": 5,
+                {"deck": "genau.academy::German::Travel", "total": 5,
                  "added": 0, "updated": 5, "already_present": 0, "skipped_audio": 0},
             ],
             "failures": [],
@@ -1079,7 +1079,7 @@ class ResultMessageTests(unittest.TestCase):
         self.assertIn("<li>", msg)
         self.assertIn("2026-11-10", msg)
         self.assertIn("Travel", msg)
-        self.assertNotIn("Language Skill Up::German::", msg)
+        self.assertNotIn("genau.academy::German::", msg)
         # only notable diffs shown: "1 new" and "1 without audio" for deck 1,
         # just "5 words" for deck 2 (no added, no skipped audio)
         self.assertIn("1 new", msg)
@@ -1104,7 +1104,7 @@ if __name__ == "__main__":
 
 
 class SyncOptionsTests(unittest.TestCase):
-    """anki-sync-options: X-LLS-Addon-Version on the pull, one-way cards."""
+    """anki-sync-options: X-GA-Addon-Version on the pull, one-way cards."""
 
     def test_pull_sends_addon_version_header_when_given(self):
         seen = {}
@@ -1117,13 +1117,13 @@ class SyncOptionsTests(unittest.TestCase):
                 return False
 
         def opener(req, timeout=None):
-            seen["version"] = req.get_header("X-lls-addon-version")
+            seen["version"] = req.get_header("X-ga-addon-version")
             return FakeRes(json.dumps(make_payload()).encode())
 
-        sync.pull("https://app.example.com", "lls_live_x", opener=opener, addon_version="1.0.0")
+        sync.pull("https://app.example.com", "ga_live_x", opener=opener, addon_version="1.0.0")
         self.assertEqual(seen["version"], "1.0.0")
         # Without the argument, no header is sent (old servers never see it).
-        sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+        sync.pull("https://app.example.com", "ga_live_x", opener=opener)
         self.assertIsNone(seen["version"])
 
     def test_pull_all_forwards_addon_version_on_every_page(self):
@@ -1146,10 +1146,10 @@ class SyncOptionsTests(unittest.TestCase):
         ]
 
         def opener(req, timeout=None):
-            seen.append(req.get_header("X-lls-addon-version"))
+            seen.append(req.get_header("X-ga-addon-version"))
             return FakeRes(json.dumps(pages.pop(0)).encode())
 
-        payload = sync.pull_all("https://app.example.com", "lls_live_x", limit=1, opener=opener, addon_version="1.0.0")
+        payload = sync.pull_all("https://app.example.com", "ga_live_x", limit=1, opener=opener, addon_version="1.0.0")
         self.assertEqual(seen, ["1.0.0", "1.0.0", "1.0.0"])
         self.assertEqual(payload["total"], 3)
         self.assertEqual(len(payload["entries"]), 3)
@@ -1195,8 +1195,8 @@ def _sets_payload(sets):
     return {"sets": sets}
 
 
-SET_A = {"id": "s1", "name": "Travel", "deck": "Language Skill Up::German::Travel", "wordCount": 2}
-SET_B = {"id": "s2", "name": "Food", "deck": "Language Skill Up::German::Food", "wordCount": 1}
+SET_A = {"id": "s1", "name": "Travel", "deck": "genau.academy::German::Travel", "wordCount": 2}
+SET_B = {"id": "s2", "name": "Food", "deck": "genau.academy::German::Food", "wordCount": 1}
 
 
 class PullSetTests(unittest.TestCase):
@@ -1261,15 +1261,15 @@ class PullSetsTests(unittest.TestCase):
         def opener(req, timeout=None):
             seen["url"] = req.full_url
             seen["auth"] = req.get_header("Authorization")
-            seen["ver"] = req.get_header("X-lls-addon-version")
+            seen["ver"] = req.get_header("X-ga-addon-version")
             return FakeRes(json.dumps(_sets_payload([SET_A, SET_B])).encode())
 
-        sets = sync.pull_sets("https://app.example.com/", "lls_live_secret", opener=opener, addon_version="1.2.0")
+        sets = sync.pull_sets("https://app.example.com/", "ga_live_secret", opener=opener, addon_version="1.2.0")
         self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/sets")
-        self.assertEqual(seen["auth"], "Bearer lls_live_secret")
+        self.assertEqual(seen["auth"], "Bearer ga_live_secret")
         self.assertEqual(seen["ver"], "1.2.0")
         self.assertEqual([s["id"] for s in sets], ["s1", "s2"])
-        self.assertEqual(sets[0]["deck"], "Language Skill Up::German::Travel")
+        self.assertEqual(sets[0]["deck"], "genau.academy::German::Travel")
 
     def test_pull_sets_404_means_old_server_returns_none(self):
         def opener(req, timeout=None):
@@ -1297,18 +1297,18 @@ class NoteGuidSetScopeTests(unittest.TestCase):
     def test_global_guid_is_byte_identical_to_1_1_0(self):
         # The legacy formula, computed independently here: the value 1.1.0
         # produces for "der Arzt" — pinned so the global pull never changes.
-        expected = "lls-" + hashlib.sha1(
-            json.dumps(["lls-glossary", sync.MODEL_ID, "der Arzt"], separators=(",", ":")).encode("utf-8")
+        expected = "ga-" + hashlib.sha1(
+            json.dumps(["ga-glossary", sync.MODEL_ID, "der Arzt"], separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         self.assertEqual(sync.note_guid("der Arzt"), expected)
         self.assertEqual(sync.note_guid("der Arzt"), sync.note_guid("der Arzt", set_id=None))
 
-    def test_set_guid_uses_lls_set_scope_and_matches_server_formula(self):
+    def test_set_guid_uses_ga_set_scope_and_matches_server_formula(self):
         # Server side (src/lib/ankiExport.ts noteGuid with guidScope
-        # "lls-set:<id>" on the per-set .apkg export): lls- + sha1 of
+        # "ga-set:<id>" on the per-set .apkg export): ga- + sha1 of
         # JSON [scope, MODEL_ID, word].
-        expected = "lls-" + hashlib.sha1(
-            json.dumps(["lls-set:s1", sync.MODEL_ID, "der Zug"], separators=(",", ":")).encode("utf-8")
+        expected = "ga-" + hashlib.sha1(
+            json.dumps(["ga-set:s1", sync.MODEL_ID, "der Zug"], separators=(",", ":")).encode("utf-8")
         ).hexdigest()
         self.assertEqual(sync.note_guid("der Zug", set_id="s1"), expected)
         # distinct from the global guid and from another set's guid; stable
@@ -1357,7 +1357,7 @@ def _http_error(code):
     return handler
 
 
-GLOBAL_DECK = "Language Skill Up::German::2026-11-15"
+GLOBAL_DECK = "genau.academy::German::2026-11-15"
 
 def _has_set_param(url):
     from urllib.parse import urlparse, parse_qs
@@ -1411,7 +1411,7 @@ class SyncAllTests(unittest.TestCase):
         deck_ids = {name: did for name, did in col.decks.names.items()}
         for n in col.notes:
             self.assertIn(n.deck_id, deck_ids.values())
-        set_a_note = next(n for n in col.notes if "lls_wa1" in n.tags)
+        set_a_note = next(n for n in col.notes if "ga_wa1" in n.tags)
         self.assertEqual(set_a_note.deck_id, deck_ids[SET_A["deck"]])
         # re-sync updates in place, adds nothing new
         result2 = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
@@ -1433,7 +1433,7 @@ class SyncAllTests(unittest.TestCase):
         msg = sync.result_message(result)
         self.assertIn("Sync complete", msg)
         self.assertIn("2026-11-15", msg)
-        self.assertNotIn("Language Skill Up::German::", msg)
+        self.assertNotIn("genau.academy::German::", msg)
         self.assertIn("2 words", msg)
         self.assertIn("2 new", msg)
 
@@ -1458,7 +1458,7 @@ class SyncAllTests(unittest.TestCase):
         # anki-sync-result-ui: failure shows the short deck name with the error
         self.assertIn("Food", msg)
         self.assertIn("HTTP 500", msg)
-        self.assertNotIn("Language Skill Up::German::Food", msg)
+        self.assertNotIn("genau.academy::German::Food", msg)
         self.assertIn(sync.RESTART_NOTE, msg)
 
     def test_401_on_sets_list_raises_token_invalid(self):
@@ -1505,11 +1505,11 @@ class SyncAllTests(unittest.TestCase):
         sync.sync_all(FakeCollection(), "https://app.example.com", "t", opener=opener,
                       on_progress=lambda d, t, label: seen.append(label))
         # notes-first-audio: the bar names the two phases; the download line still
-        # carries the short deck name (no "Language Skill Up::" prefix).
+        # carries the short deck name (no "genau.academy::" prefix).
         self.assertTrue(any(l == sync.PHASE_NOTES for l in seen))
         self.assertTrue(any("Downloading" in l and "glossary" in l for l in seen))
         self.assertTrue(any("Downloading" in l and "Travel" in l for l in seen))
-        self.assertFalse(any("Language Skill Up::" in l for l in seen))
+        self.assertFalse(any("genau.academy::" in l for l in seen))
 
 
 
@@ -1580,7 +1580,7 @@ class NotesFirstSyncAllTests(unittest.TestCase):
         # every audio request came after all three notes existed
         self.assertEqual(notes_at_audio, [3, 3])  # one per deck
         for note in col.notes:
-            self.assertTrue(note.fields[4].startswith("[sound:lls_"))
+            self.assertTrue(note.fields[4].startswith("[sound:ga_"))
         # every pull asked for text only, at the 200-entry page size
         for url in calls:
             if "/api/anki-sync/glossary" in url:
@@ -1639,8 +1639,8 @@ class NotesFirstSyncAllTests(unittest.TestCase):
         col = FakeCollection()
         result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
         self.assertEqual(result["decks"][0]["added"], 1)
-        self.assertEqual(col.notes[0].fields[4], "[sound:lls_g1.mp3]")
-        self.assertEqual(col.media.files["lls_g1.mp3"], b"\x09")
+        self.assertEqual(col.notes[0].fields[4], "[sound:ga_g1.mp3]")
+        self.assertEqual(col.media.files["ga_g1.mp3"], b"\x09")
         # the fallback is a single-phase sync: no audio request at all
         self.assertFalse(any("/api/anki-sync/audio" in u for u in calls))
 
@@ -1661,8 +1661,8 @@ class NotesFirstSyncAllTests(unittest.TestCase):
         opener2, _ = _router(routes)
         sync.sync_all(col, "https://app.example.com", "t", opener=opener2, speed=0.8)
         self.assertEqual(calls, [{"ids": ["g3"], "speed": 0.8}])
-        self.assertEqual(col.media.files["lls_g3.mp3"], b"\x01\x02")
-        self.assertEqual(col.media.files["lls_g1.mp3"], b"\x01\x02")  # untouched
+        self.assertEqual(col.media.files["ga_g3.mp3"], b"\x01\x02")
+        self.assertEqual(col.media.files["ga_g1.mp3"], b"\x01\x02")  # untouched
 
     def test_regenerate_requests_every_entry_with_a_sentence_and_forces_the_cache(self):
         calls = []
@@ -1759,10 +1759,10 @@ class AnkiAudioSpeedTests(unittest.TestCase):
             urls.append(req.full_url)
             return FakeRes(json.dumps(make_payload()).encode())
 
-        sync.pull("https://app.example.com", "lls_live_x", opener=opener)
+        sync.pull("https://app.example.com", "ga_live_x", opener=opener)
         self.assertNotIn("speed=", urls[0])
         self.assertNotIn("force=", urls[0])
-        sync.pull("https://app.example.com", "lls_live_x", opener=opener, speed=0.8, force=True)
+        sync.pull("https://app.example.com", "ga_live_x", opener=opener, speed=0.8, force=True)
         self.assertIn("speed=0.8", urls[1])
         self.assertIn("force=1", urls[1])
 
@@ -1789,7 +1789,7 @@ class AnkiAudioSpeedTests(unittest.TestCase):
             self.assertIn("speed=1.2", u)
             self.assertIn("force=1", u)
 
-    def test_sync_all_forwards_options_to_pulls_and_writes(self):
+    def test_sync_all_forwards_options_to_puga_and_writes(self):
         from unittest import mock
         routes = _standard_routes(sets=[SET_A], set_handlers={"s1": _ok(_page(SET_A["deck"], [_entry("wa1", "der Zug")]))})
         opener, calls = _router(routes)
@@ -1812,19 +1812,19 @@ class AnkiAudioSpeedTests(unittest.TestCase):
     def test_regenerate_off_keeps_existing_audio_and_media_but_updates_text(self):
         col = FakeCollection()
         sync.sync_collection(col, make_payload())
-        w1 = next(n for n in col.notes if "lls_w1" in n.tags)
-        self.assertEqual(dict(zip(sync.FIELD_NAMES, w1.fields))["Audio"], "[sound:lls_w1.mp3]")
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")
+        w1 = next(n for n in col.notes if "ga_w1" in n.tags)
+        self.assertEqual(dict(zip(sync.FIELD_NAMES, w1.fields))["Audio"], "[sound:ga_w1.mp3]")
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x01\x02\x03\x04")
         changed = make_payload()
         changed["entries"][0]["sentenceTrans"] = "I am going to the doctor."
         changed["entries"][0]["audioBase64"] = base64.b64encode(b"\x09\x09").decode()
         result = sync.sync_collection(col, changed, regenerate_audio=False)
         self.assertEqual(result["updated"], 2)
-        w1 = next(n for n in col.notes if "lls_w1" in n.tags)
+        w1 = next(n for n in col.notes if "ga_w1" in n.tags)
         fields = dict(zip(sync.FIELD_NAMES, w1.fields))
-        self.assertEqual(fields["Audio"], "[sound:lls_w1.mp3]")  # audio untouched
+        self.assertEqual(fields["Audio"], "[sound:ga_w1.mp3]")  # audio untouched
         self.assertEqual(fields["SentenceTrans"], "I am going to the doctor.")  # text updated
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")  # media not rewritten
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x01\x02\x03\x04")  # media not rewritten
 
     def test_regenerate_on_by_default_rewrites_audio(self):
         col = FakeCollection()
@@ -1833,7 +1833,7 @@ class AnkiAudioSpeedTests(unittest.TestCase):
         changed["entries"][0]["audioBase64"] = base64.b64encode(b"\x09\x09").decode()
         result = sync.sync_collection(col, changed)
         self.assertEqual(result["updated"], 2)
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x09\x09")
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x09\x09")
 
     def test_regenerate_replaces_existing_media_under_the_same_name(self):
         # The backend's write_data renames on a name conflict instead of
@@ -1842,13 +1842,13 @@ class AnkiAudioSpeedTests(unittest.TestCase):
         # API first, or the note keeps the old sound and mobile never gets it.
         col = FakeCollection()
         sync.sync_collection(col, make_payload())
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x01\x02\x03\x04")
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x01\x02\x03\x04")
         changed = make_payload()
         changed["entries"][0]["audioBase64"] = base64.b64encode(b"\x09\x09").decode()
         sync.sync_collection(col, changed)
-        self.assertEqual(col.media.files["lls_w1.mp3"], b"\x09\x09")  # same name, new bytes
-        self.assertNotIn("lls_w1_2.mp3", col.media.files)  # no renamed duplicate
-        self.assertEqual(col.media.trashed, ["lls_w1.mp3"])  # old file removed via the media API
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"\x09\x09")  # same name, new bytes
+        self.assertNotIn("ga_w1_2.mp3", col.media.files)  # no renamed duplicate
+        self.assertEqual(col.media.trashed, ["ga_w1.mp3"])  # old file removed via the media API
 
     def test_new_note_gets_audio_even_when_regenerate_off(self):
         col = FakeCollection()
@@ -1861,7 +1861,7 @@ class AnkiAudioSpeedTests(unittest.TestCase):
         result = sync.sync_collection(col, make_payload(entries), regenerate_audio=False)
         self.assertEqual(result["added"], 1)
         self.assertEqual(result["updated"], 2)
-        self.assertEqual(col.media.files["lls_w3.mp3"], b"\x07")
+        self.assertEqual(col.media.files["ga_w3.mp3"], b"\x07")
 
     def test_fetch_preview_returns_bytes_and_sends_speed(self):
         seen = {}
@@ -1871,10 +1871,10 @@ class AnkiAudioSpeedTests(unittest.TestCase):
             seen["auth"] = req.get_header("Authorization")
             return FakeRes(b"\x01\x02\x03")
 
-        data = sync.fetch_preview("https://app.example.com/", "lls_live_x", 0.8, opener=opener)
+        data = sync.fetch_preview("https://app.example.com/", "ga_live_x", 0.8, opener=opener)
         self.assertEqual(data, b"\x01\x02\x03")
         self.assertEqual(seen["url"], "https://app.example.com/api/anki-sync/preview?speed=0.8")
-        self.assertEqual(seen["auth"], "Bearer lls_live_x")
+        self.assertEqual(seen["auth"], "Bearer ga_live_x")
 
     def test_fetch_preview_error_mapping(self):
         def err(code, body=b"{}"):
@@ -1883,20 +1883,20 @@ class AnkiAudioSpeedTests(unittest.TestCase):
             return opener
 
         with self.assertRaises(sync.TokenInvalidError):
-            sync.fetch_preview("https://app.example.com", "lls_live_x", 1, opener=err(401))
+            sync.fetch_preview("https://app.example.com", "ga_live_x", 1, opener=err(401))
         with self.assertRaises(sync.SyncError) as ctx:
-            sync.fetch_preview("https://app.example.com", "lls_live_x", 1, opener=err(404))
+            sync.fetch_preview("https://app.example.com", "ga_live_x", 1, opener=err(404))
         self.assertIn("does not offer audio preview", str(ctx.exception))
         outdated = json.dumps({"error": {"code": "ANKI_SYNC_ADDON_OUTDATED", "message": "update first"}}).encode()
         with self.assertRaises(sync.AddonOutdatedError) as ctx2:
-            sync.fetch_preview("https://app.example.com", "lls_live_x", 1, opener=err(426, outdated))
+            sync.fetch_preview("https://app.example.com", "ga_live_x", 1, opener=err(426, outdated))
         self.assertIn("update first", str(ctx2.exception))
 
         def offline(req, timeout=None):
             raise urllib.error.URLError("no route")
 
         with self.assertRaises(sync.SyncError) as ctx3:
-            sync.fetch_preview("https://app.example.com", "lls_live_x", 1, opener=offline)
+            sync.fetch_preview("https://app.example.com", "ga_live_x", 1, opener=offline)
         self.assertIn("Could not reach the server", str(ctx3.exception))
 
     def test_result_message_notes_speed_only_when_given(self):
@@ -2053,13 +2053,13 @@ class SanitizeEntryIdTests(unittest.TestCase):
         self.assertEqual(result["skipped_invalid"], 1)
         self.assertEqual(len(col.notes), 1)
         # No file was written for the malicious id.
-        self.assertNotIn("lls_../../evil.mp3", col.media.files)
+        self.assertNotIn("ga_../../evil.mp3", col.media.files)
         for fname in col.media.files:
             self.assertNotIn("..", fname)
             self.assertNotIn("/", fname)
 
     def test_result_message_shows_skipped_invalid_count(self):
-        result = {"deck": "Language Skill Up::German::2026-11-10", "total": 5,
+        result = {"deck": "genau.academy::German::2026-11-10", "total": 5,
                   "added": 3, "updated": 1, "already_present": 0,
                   "skipped_audio": 0, "skipped_invalid": 1}
         msg = sync.result_message(result)

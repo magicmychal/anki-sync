@@ -7,11 +7,11 @@ add-on's `sync_collection` against a **throwaway collection created with
 Anki's own backend** (the official `anki` wheel) and asserts the
 anki-sync-deck-progress behaviour with a real collection:
 
-- with the "LL Language Stories" notetype pre-existing and pinned to Default
+- with the "genau.academy" notetype pre-existing and pinned to Default
   (the regression case — a template `did` beats the deck id passed to
-  `add_note`), synced cards still land in `Language Skill Up::German::<date>`;
+  `add_note`), synced cards still land in `genau.academy::German::<date>`;
 - a re-sync moves cards left in Default into the new dated deck;
-- `.apkg`-imported notes (same guid, no `lls_` tag) are never moved;
+- `.apkg`-imported notes (same guid, no `ga_` tag) are never moved;
 - `on_progress` fires once per entry;
 - a notetype created by an old release (pre-2026-11-07 templates) is upgraded
   in place on sync to the current card layout (anki-card-front-context:
