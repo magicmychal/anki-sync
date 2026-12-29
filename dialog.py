@@ -46,7 +46,7 @@ try:
 except ImportError:
     import sync
 
-PREVIEW_CALLER = "lls-sync-preview"
+PREVIEW_CALLER = "ga-sync-preview"
 
 INTRO = "Choose what this sync should do. Cards already in Anki are never deleted."
 HELP_SPEED = (
@@ -303,7 +303,7 @@ if QT_AVAILABLE:
                     self.play_btn.setEnabled(True)
                 return
             data = future.result()
-            path = namedtmp("lls-preview.mp3")
+            path = namedtmp("ga-preview.mp3")
             with open(path, "wb") as f:
                 f.write(data)
             _play_preview_file(path)
