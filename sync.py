@@ -831,9 +831,17 @@ def _write_note(col, entry, entry_id, fields, set_id, deck_id, model, cards_mode
     """
     guid = note_guid(entry_word(entry) or "", set_id=set_id)
     tag = "ga_%s" % entry_id
-    ours = col.find_notes("tag:%s" % tag)
+    old_tag = "lls_%s" % entry_id
+    # Check for new tag first, then old tag (for migration)
+    ours = col.find_notes("tag:%s" % tag) or col.find_notes("tag:%s" % old_tag)
     if ours:
         note = col.get_note(ours[0])
+        # Migrate GUID if it's still the old format
+        if note.guid != guid and note.guid.startswith("lls-"):
+            note.guid = guid
+        # Migrate tag from old to new
+        if old_tag in note.tags and tag not in note.tags:
+            note.tags = [t.replace(old_tag, tag) if t == old_tag else t for t in note.tags]
         for name in FIELD_NAMES:
             if name == "Audio" and not replace_audio:
                 continue  # keep the existing audio field and media file
@@ -1166,6 +1174,79 @@ def _retry_once(fn):
         return None, e
 
 
+def migrate_notetype(col):
+    """Rename the notetype from 'LL Language Stories' to 'genau.academy'
+    in place (same MODEL_ID). Idempotent. Existing notes keep their content
+    because field ords, templates, and model ID are unchanged."""
+    old_name = "LL Language Stories"
+    new_name = MODEL_NAME  # "genau.academy"
+    model = col.models.by_name(old_name)
+    if model and model["name"] != new_name:
+        model["name"] = new_name
+        col.models.save(model)
+
+
+def migrate_decks(col):
+    """Rename decks from 'Language Skill Up::' prefix to 'genau.academy::'.
+    Idempotent. Uses Anki's deck rename API which preserves hierarchical
+    structure."""
+    old_prefix = "Language Skill Up::"
+    new_prefix = "genau.academy::"
+    for deck_name in list(col.decks.names()):
+        if deck_name.startswith(old_prefix):
+            new_name = new_prefix + deck_name[len(old_prefix):]
+            col.decks.rename(deck_name, new_name)
+
+
+def migrate_notes_and_media(col):
+    """Migrate notes from old format (lls_ tags, lls_*.mp3 media) to new format
+    (ga_ tags, ga_*.mp3 media). Idempotent.
+
+    Strategy: find notes by old tag, update their tags and Audio field.
+    Rename media files (read, write new, keep old per 'nothing is ever deleted').
+    GUID migration happens during sync when the full payload is available."""
+    # Find all notes with old tags
+    old_tag_notes = col.find_notes("tag:lls_*")
+    for nid in old_tag_notes:
+        note = col.get_note(nid)
+        # Extract entry id from tag and replace lls_ with ga_
+        new_tags = []
+        for t in note.tags:
+            if t.startswith("lls_"):
+                new_tags.append("ga_" + t[4:])
+            else:
+                new_tags.append(t)
+        note.tags = new_tags
+        
+        # Update Audio field if it references old media
+        if "Audio" in note and note["Audio"]:
+            note["Audio"] = note["Audio"].replace("lls_", "ga_")
+        
+        col.update_note(note)
+    
+    # Rename media files
+    try:
+        media_files = col.media.files()
+    except AttributeError:
+        media_files = []
+    for filename in media_files:
+        if filename.startswith("lls_") and filename.endswith(".mp3"):
+            new_filename = "ga_" + filename[4:]
+            try:
+                data = col.media.read_data(filename)
+                col.media.write_data(new_filename, data)
+                # Note: we don't delete the old file per "nothing is ever deleted" rule
+            except Exception:
+                pass  # skip files that can't be read
+
+
+def migrate_collection(col):
+    """Run all migrations. Idempotent — safe to call on every sync."""
+    migrate_notetype(col)
+    migrate_decks(col)
+    migrate_notes_and_media(col)
+
+
 def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=False, deck_totals=None):
     """One sync click, in two phases: every note first, then the audio.
 
@@ -1195,6 +1276,9 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     sync.PHASE_AUDIO, cumulative across decks within a phase, plus a
     "Downloading <deck>…" line before each pull. Nothing is ever deleted.
     """
+    # Run migrations first (idempotent — safe on every sync)
+    migrate_collection(col)
+    
     decks = []
     failures = []
     pending = []
