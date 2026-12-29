@@ -75,7 +75,6 @@ HTTP client (urllib).
   `.apkg` export. Both repos must change together.
 - **HTTPS only** — the bearer token is never logged or exposed.
 - **Guard all `aqt`/`anki` imports** — modules stay importable outside Anki.
-- **Never bump `human_version`** without explicit user request.
 - **Changelog** — every user-visible change gets an entry.
 
 ## Out of scope
@@ -83,27 +82,22 @@ HTTP client (urllib).
 - We are NOT changing the server-side API routes or endpoints in this repo
   (those are in llm-language-stories).
 - We are NOT changing the sync logic, two-phase flow, or audio handling.
-- We are NOT bumping `human_version` (release-only, explicit request).
 - We are NOT adding new features — this is purely a rename/rebrand.
 
-## Open questions
+## Resolved decisions
 
-- **Migration timing**: Should migration happen automatically on first sync,
-  or should there be a one-time migration prompt/dialog?
-- **GUID migration strategy**: When changing GUIDs from `lls-` to `ga-`, do
-  we update existing notes' GUIDs in place, or create new notes and delete
-  old ones? (The "nothing is ever deleted" rule suggests in-place update.)
-- **Deck name migration**: Anki decks are hierarchical ("genau.academy::German::date").
-  When renaming "Language Skill Up::German::date" to "genau.academy::German::date",
-  do we rename the parent deck too, or only the leaf?
-- **Notetype migration**: The notetype "LL Language Stories" has an ID
-  (`MODEL_ID = 1700000000001`). When renaming to "genau.academy", do we
-  keep the same ID (in-place rename) or create a new notetype?
-- **Backward compatibility window**: How long do we support old-format
-  data? Should the migration be one-way (old data becomes new format) or
-  should we support both formats simultaneously?
-- **Server coordination**: The server must accept both old (`lls-`) and new
-  (`ga-`) GUID formats during transition, or the add-on must send both?
+- **Migration timing**: Automatic on first sync, before pulling new data.
+- **GUID migration strategy**: Update in place during sync when full payload
+  is available. Notes found by tag, not by GUID.
+- **Deck name migration**: Rename all decks with old prefix using Anki's
+  deck rename API. Hierarchical structure preserved.
+- **Notetype migration**: In-place rename, same MODEL_ID (`1700000000001`).
+- **Backward compatibility window**: `human_version` bump triggers 426 gate.
+  New add-on reads both old and new formats during transition.
+- **Server coordination**: Server and add-on changes ship **simultaneously**.
+- **config.json serverUrl**: Stays the same for now — will be changed later.
+- **human_version bump**: **Approved** — will bump to trigger upgrade gate.
+- **.apkg-imported notes**: **Approved** — migrate them as well.
 
 ## Source
 

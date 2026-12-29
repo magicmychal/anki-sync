@@ -213,7 +213,8 @@ The `migrate_collection_if_needed` function:
 
 ## Env vars and config
 
-- `config.json` `serverUrl` default may need updating to the new server URL
+- `config.json` `serverUrl` stays the same for now (`https://llm-language-stories.beetal-bebop.ts.net/`) — will be updated later
+- `manifest.json` `human_version` WILL be bumped to trigger the 426 upgrade gate on the server
 - No new env vars
 
 ## Security/data considerations
@@ -238,35 +239,36 @@ The `migrate_collection_if_needed` function:
    server during transition.
 4. **User has manually created decks with similar names**: Migration should
    only touch decks that match the exact old prefix "Language Skill Up::".
-5. **Notes imported via .apkg with old GUIDs**: These should also be migrated
-   or at least deduplicated correctly.
+5. **Notes imported via .apkg with old GUIDs**: These ARE migrated as well.
+   They will be found by content/word matching during sync and updated to
+   the new format (new GUID, new tag).
 6. **Large collections**: Migration should be efficient — batch operations
    where possible.
 
-## Open technical questions
+## Resolved decisions
 
-1. **GUID migration complexity**: The GUID is content-based and includes the
-   scope ("lls-glossary" vs "lls-set:<id>"). To migrate a GUID, we need to know
-   which scope was used. Options:
-   - Store scope information in a tag or field during initial sync
-   - Recompute GUIDs during sync when we have the full payload
-   - Use a mapping table (old GUID → new GUID) stored in the collection
+1. **GUID migration complexity**: RESOLVED — Recompute GUIDs during sync when
+   we have the full payload. Notes are found by tag (`lls_<id>`), not by GUID,
+   so the scope doesn't need to be reverse-engineered.
 
-2. **Deck rename API**: Anki's deck rename API (`col.decks.rename`) may have
-   limitations with hierarchical names. Need to verify it works correctly
-   for "Language Skill Up::German::date" → "genau.academy::German::date".
+2. **Deck rename API**: RESOLVED — Use Anki's deck rename API
+   (`col.decks.rename`). Hierarchical names are supported.
 
-3. **Notetype rename**: Can we rename a notetype in place while keeping the
-   same model ID? Or do we need to create a new notetype and migrate notes?
+3. **Notetype rename**: RESOLVED — Rename in place while keeping the same
+   model ID (`1700000000001`). Field ords, templates, and notes keep content.
 
-4. **Media file rename**: Anki's media API may not have a direct rename
-   function. We may need to read, write new, delete old — but "nothing is
-   ever deleted" rule complicates this.
+4. **Media file rename**: RESOLVED — Read, write new file, keep old file
+   (per "nothing is ever deleted" rule). Old files become orphaned but
+   harmless.
 
-5. **Server coordination**: The server must accept `ga-` GUIDs and
-   `X-GA-Addon-Version` header. This requires a companion change in the
-   llm-language-stories repo. What's the deployment order?
+5. **Server coordination**: RESOLVED — Server and add-on changes ship
+   **simultaneously**. The server must accept `ga-` GUIDs and
+   `X-GA-Addon-Version` header at the same time the new add-on is released.
 
-6. **Backward compatibility window**: How long should the add-on support
-   both old and new formats? Should old add-on versions continue to work
-   against the new server?
+6. **Backward compatibility window**: RESOLVED — The `human_version` bump
+   triggers the 426 upgrade gate. Old add-ons will be forced to upgrade.
+   During transition, the new add-on can read both old and new formats.
+
+7. **.apkg-imported notes**: RESOLVED — Notes imported via .apkg with old
+   GUIDs ARE migrated as well. They will be found by content/word matching
+   during sync and updated to the new format.

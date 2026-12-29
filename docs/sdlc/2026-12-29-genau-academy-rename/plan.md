@@ -276,15 +276,15 @@ Branch: `feature/genau-academy-rename` — every task commits here.
 - **Verify**: `python3 -m pytest tests -v` — all tests pass.
 - **Commit**: "Update tests for genau.academy rename"
 
-### Task 10 — Update config.json
+### Task 10 — Bump human_version in manifest.json
 
 - **Files**:
-  - Modify `config.json` (line 2: `serverUrl`)
-- **What changes**: Update the default `serverUrl` to the new server URL.
-  **Note**: The actual URL depends on the server deployment — this should be
-  confirmed with the user before committing.
-- **Verify**: Manual review.
-- **Commit**: "Update default serverUrl in config.json"
+  - Modify `manifest.json` (line 7: `"human_version": "1.4.0"` → next version, e.g. `"1.5.0"`)
+- **What changes**: Bump the `human_version` to trigger the 426 upgrade gate
+  on the server. The server will reject old add-on versions, forcing users
+  to upgrade. **User approved this bump.**
+- **Verify**: Manual review. The version should be a minor bump (e.g. 1.4.0 → 1.5.0).
+- **Commit**: "Bump human_version to trigger upgrade gate"
 
 ### Task 11 — Update README.md
 
@@ -324,16 +324,13 @@ Branch: `feature/genau-academy-rename` — every task commits here.
    again — verify migration works and no data is lost.
 6. Spec AC1–AC7 walked one by one against test names.
 
-## Open decisions for the user
+## Decisions (resolved with user)
 
-1. **config.json serverUrl**: What is the new server URL? (Currently
-   `https://llm-language-stories.beetal-bebop.ts.net/`)
-2. **Server deployment order**: Should the server repo change ship before,
-   after, or simultaneously with this add-on rename?
-3. **human_version bump**: Should we bump `human_version` in manifest.json
-   to trigger the 426 upgrade gate on the server?
-4. **Migration of .apkg-imported notes**: Notes imported via .apkg with old
-   GUIDs — should they be migrated too, or left as-is?
+1. **config.json serverUrl**: Stays the same for now — will be changed later.
+2. **Server deployment order**: Server and add-on changes ship **simultaneously**.
+3. **human_version bump**: **Approved** — bump to trigger the 426 upgrade gate (Task 10).
+4. **.apkg-imported notes**: **Approved** — migrate them as well. They will be
+   found by content/word matching during sync and updated to the new format.
 
 ## Self-interrogation
 
@@ -350,5 +347,6 @@ Branch: `feature/genau-academy-rename` — every task commits here.
   package, migrations, tests) can be reviewed and rejected independently.
 - **Spec coverage**: AC1 → Task 1; AC2 → Tasks 2-3, 8; AC3 → Tasks 5-8;
   AC4 → Task 2; AC5 → Task 4; AC6 → Task 4; AC7 → Task 9.
+  Version bump → Task 10.
 - **Stranger test**: All identifier mappings are listed in a table, migration
   strategy is decided, and each task names exact files and line numbers.
