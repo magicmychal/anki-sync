@@ -1,4 +1,4 @@
-"""Language Skill Up Sync — the sync options dialog (anki-audio-speed).
+"""genau.academy Sync — the sync options dialog (anki-audio-speed).
 
 Shown by __init__.run_with_ui() before the background sync starts. Stock Qt
 widgets and Anki's native palette only — the stitch mock-ups
@@ -60,7 +60,7 @@ HELP_REGEN = (
 NOT_CONFIGURED = (
     "No access token configured. Generate a token in the app under "
     "Settings \u2192 Anki Sync, then paste it into this add-on's config: "
-    "Tools \u2192 Add-ons \u2192 Language Skill Up Sync \u2192 Config."
+    "Tools \u2192 Add-ons \u2192 genau.academy Sync \u2192 Config."
 )
 SAMPLE_CAPTION = "Sample sentence in your target language"
 
@@ -124,7 +124,7 @@ if QT_AVAILABLE:
             self._options = None
             self._preview_playing = False
             self._play_timer = None
-            self.setWindowTitle("Sync with Language Skill Up")
+            self.setWindowTitle("Sync with genau.academy")
             self.setMinimumWidth(520)
 
             root = QVBoxLayout(self)
@@ -210,7 +210,7 @@ if QT_AVAILABLE:
                 AddonsDialog(mw).exec()
             except Exception:
                 showInfo(
-                    "Open Tools \u2192 Add-ons \u2192 Language Skill Up Sync \u2192 Config "
+                    "Open Tools \u2192 Add-ons \u2192 genau.academy Sync \u2192 Config "
                     "and paste the token there."
                 )
 

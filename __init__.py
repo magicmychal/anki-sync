@@ -1,4 +1,4 @@
-"""Language Skill Up Sync — Anki add-on (anki-addon-sync).
+"""genau.academy Sync — Anki add-on (anki-addon-sync).
 
 Adds a "Sync with Language Skill Up" item to Anki's Tools menu. On click it
 pulls the user's global glossary from the app server with the bearer token
@@ -28,8 +28,8 @@ except ImportError:
     sync = None
     dialog = None
 
-MENU_LABEL = "Sync with Language Skill Up"
-PROGRESS_LABEL = "Syncing with Language Skill Up…"
+MENU_LABEL = "Sync with genau.academy"
+PROGRESS_LABEL = "Syncing with genau.academy…"
 
 
 def addon_version():
@@ -131,7 +131,7 @@ def run_with_ui():
             if progress_dialog is not None:
                 progress_dialog.close()
             progress_dialog = QProgressDialog(label, None, 0, max(total, 1), mw)
-            progress_dialog.setWindowTitle("Sync with Language Skill Up")
+            progress_dialog.setWindowTitle("Sync with genau.academy")
             progress_dialog.setCancelButton(None)
             progress_dialog.setMinimumDuration(0)
             progress_dialog.setValue(0)

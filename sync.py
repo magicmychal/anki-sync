@@ -1,4 +1,4 @@
-"""Language Skill Up Sync — the sync core (anki-addon-sync).
+"""genau.academy Sync — the sync core (anki-addon-sync).
 
 Pulls the user's global glossary from the app server over HTTPS with a bearer
 token (GET /api/anki-sync/glossary) and writes the notes into the collection
@@ -41,7 +41,7 @@ import urllib.request
 # --- note shape, ported verbatim from src/lib/ankiExport.ts ---
 
 MODEL_ID = 1700000000001
-MODEL_NAME = "LL Language Stories"
+MODEL_NAME = "genau.academy"
 FIELD_NAMES = ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]
 
 # target-language-beta: in-place renames of the pre-rename note shape.
