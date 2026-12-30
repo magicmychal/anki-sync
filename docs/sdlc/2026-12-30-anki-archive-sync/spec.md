@@ -71,15 +71,23 @@ Mapped to exact existing files. Format: requirement → file(s).
 
 ### HTTP client — new archived-endpoint pull
 
-- **`pull_archived(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, offset=None, limit=None, since=None)`** — `sync.py`.
+- **`pull_archived(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, offset=None, limit=None)`** — `sync.py`.
   GET `{serverUrl}/api/anki-sync/archived` with the bearer token and
   `X-GA-Addon-Version` header (same pattern as `pull_sets`). Supports
-  `?set=<id>`, `?offset=`, `?limit=`, `?since=` query params. Returns the
+  `?set=<id>`, `?offset=`, `?limit=` query params (ADR-5: no `?since=`
+  cursor — eager paging only). Returns the
   parsed payload `{sets, words, tombstones, total}`. Returns `None` on
   HTTP 404 (server without the endpoint — caller skips the archive phase).
   401 maps to `TokenInvalidError`/`TokenExpiredError` like `pull_sets`.
   All entry ids in the response are validated with `sanitize_entry_id()`
   before use.
+- **`pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200)`** — `sync.py`.
+  Eager paging (ADR-5): fetches all pages of the archived endpoint.
+  The server paginates the `words` list only. `sets` and `tombstones`
+  are taken from the FIRST page only (subsequent pages' arrays are
+  ignored). Only `words` accumulates across pages. Stop condition:
+  accumulated word count >= `total`, or a page returns no words, or
+  `total` is None (no paging support).
 
 ### Archive signal processing — collection operations
 
@@ -97,40 +105,46 @@ Mapped to exact existing files. Format: requirement → file(s).
     delete.
   - Returns `{"suspended": n, "deleted": n, "skipped": n}`.
 - **`unsuspend_restored(col, archived_payload)`** — `sync.py`.
-  Find all notes carrying the tracking tag `ga_arch_suspended`. For each,
-  extract the entry id from its `ga_<id>` tag. If that id is NOT in the
-  archived `words` list (and not in a global tombstone), unsuspend its
-  cards and remove the tracking tag. Returns the unsuspended count.
+  Find all notes carrying the tracking tag `ga_arch_suspended` (ADR-4:
+  plain marker tag). For each, extract the entry id from its sibling
+  `ga_<id>` tag (cross-referenced). If that id is NOT in the archived
+  `words` list (and not in a global tombstone), unsuspend its cards and
+  remove the tracking tag. Returns the unsuspended count.
 - **`suspend_note_cards(col, note)`** / **`unsuspend_note_cards(col, note)`** —
-  `sync.py`. Suspend/unsuspend all cards of a note using public Anki APIs
-  (exact API to be confirmed by research — see open questions). Must work
-  on both real collections and the fake collection in tests.
+  `sync.py`. Suspend/unsuspend all cards of a note using the public
+  scheduler API: `col.sched.suspend_cards(card_ids)` /
+  `col.sched.unsuspend_cards(card_ids)` (ADR-1). Must work on both real
+  collections and the fake collection in tests.
 - **`delete_notes_by_tag(col, tag)`** — `sync.py`. Find notes by tag and
-  delete them via the public Anki note-deletion API. Returns the count.
-  Used ONLY for global tombstones.
+  delete them via `col.remove_notes(note_ids)` (ADR-1). Returns the count.
+  Used ONLY for global tombstones (`scope == "global"`, ADR-6).
 - **Tracking tag constant** — `sync.py`: `ARCHIVE_SUSPEND_TAG = "ga_arch_suspended"`.
 
 ### Sync integration
 
 - **`sync_all()`** — `sync.py`: after the notes phase (phase 1) and before
-  or after the audio phase (phase 2) — ordering to be decided (open
-  question #1) — call `pull_archived()` then `apply_archive_signal()` and
-  `unsuspend_restored()`. Merge the counts into the result dict.
-  On 404 from `pull_archived()`, skip the archive phase entirely.
+  the audio phase (phase 2) (ADR-2) — call `pull_archived_all()` then
+  `apply_archive_signal()` and `unsuspend_restored()`. Merge the counts
+  into the result dict. On 404 from `pull_archived_all()`, skip the
+  archive phase entirely. On other `SyncError`, log to `failures` and
+  continue the sync (do not abort).
 - **Result dict** — `sync.py`: `sync_all()` returns
   `{"decks": [...], "failures": [...], "archive": {"suspended": n, "unsuspended": n, "deleted": n, "skipped": n}}`.
   The `archive` key is always present (all zeros when the endpoint 404s
   or no signals are found).
 - **`result_message()`** — `sync.py`: when the `archive` counts are
-  non-zero, add a line to the result dialog showing suspended /
-  unsuspended / deleted counts. English-only, HTML-escaped.
+  non-zero, add a dedicated "Archive" HTML section to the result dialog
+  (ADR-3) showing suspended / unsuspended / deleted counts. Only shown
+  when at least one count is non-zero. English-only, HTML-escaped.
 
 ### Test infrastructure
 
 - **`tests/test_sync.py`** — extend `FakeCollection` with:
-  - `suspend_cards(card_ids)` / `unsuspend_cards(card_ids)` — set/clear a
-    `suspended` flag on `FakeCard`.
-  - `remove_notes(note_ids)` — remove notes and their cards.
+  - A `sched` sub-object with `suspend_cards(card_ids)` /
+    `unsuspend_cards(card_ids)` — set/clear a `suspended` flag on
+    `FakeCard` (matching the real `col.sched` API, ADR-1).
+  - `remove_notes(note_ids)` — remove notes and their cards (matching
+    the real `col.remove_notes` API, ADR-1).
   - `FakeCard` gains a `suspended` attribute (default `False`).
   - New test class `ArchiveSignalTests` covering AC1–AC14.
 
@@ -153,7 +167,7 @@ Mapped to exact existing files. Format: requirement → file(s).
 - **Server endpoints called by the add-on**:
   - `GET /api/anki-sync/archived` — **new** (server-side, already approved
     in llm-language-stories). Request: bearer token + optional
-    `?set=<id>`, `?offset=`, `?limit=`, `?since=`. Response:
+    `?set=<id>`, `?offset=`, `?limit=`. Response:
     ```json
     {
       "sets": [{ "id": "...", "archivedAt": 1234567890 }],
@@ -162,15 +176,20 @@ Mapped to exact existing files. Format: requirement → file(s).
       "total": 42
     }
     ```
+  - The server paginates the `words` list only. `sets` and `tombstones`
+    are returned on the first page; the add-on takes them from there
+    (ADR-5).
   - `GET /api/anki-sync/glossary` — **unchanged** (archived entries are
     filtered out server-side; the add-on does not receive them).
   - `GET /api/anki-sync/sets` — **unchanged** (archived sets excluded
     server-side).
-- **Anki APIs used** (public, documented — exact names to be confirmed
-  by research):
-  - Card suspension: suspend/unsuspend card ids via the scheduler or
-    collection API.
-  - Note deletion: remove notes (and their cards) via the collection API.
+- **Anki APIs used** (public, documented — confirmed by ADR-1):
+  - Card suspension: `col.sched.suspend_cards(card_ids)` /
+    `col.sched.unsuspend_cards(card_ids)` — on `SchedulerBase`,
+    accessed via `col.sched`.
+  - Card suspension by note: `col.sched.suspend_notes(note_ids)`.
+  - Note deletion: `col.remove_notes(note_ids)` — removes notes and
+    their cards.
   - Note search: `col.find_notes("tag:ga_<id>")` (already used).
   - Note retrieval: `col.get_note(nid)` (already used).
 
@@ -184,18 +203,18 @@ Mapped to exact existing files. Format: requirement → file(s).
 - **Minimum version**: Anki 2.1.50 (`min_point_version: 50` in
   `manifest.json` — unchanged).
 - **Public APIs only**: no private/undocumented `anki` or `aqt` modules.
-  Card suspension/unsuspension and note deletion must use documented
-  public API surface. Candidate APIs (to be verified by research):
-  `col.sched.suspend_cards(ids)` / `col.sched.unsuspend_cards(ids)`,
-  `col.remove_notes(ids)`. The research stage must confirm which APIs are
-  stable across Anki 2.1.50 through current releases.
+  The exact APIs are confirmed by ADR-1: `col.sched.suspend_cards(ids)`,
+  `col.sched.unsuspend_cards(ids)`, `col.sched.suspend_notes(ids)`,
+  `col.remove_notes(ids)`. These are snake_case APIs stable across
+  Anki 2.1.50 through current releases.
 - **Threading model**: the archive phase runs inside the existing
   `sync_all()` background task (`mw.taskman.run_in_background` with
   `uses_collection=True`), same as the notes and audio phases. Collection
   access is serialized by the task manager. No new threading.
 - **Progress dialog**: the archive phase is quick (one HTTP call + local
-  collection operations). It can reuse the existing progress dialog or
-  run without additional progress indication. To be decided in planning.
+  collection operations). It does not emit `on_progress` updates — the
+  progress dialog pauses briefly during this phase. No additional
+  progress indication is needed.
 
 ## Build and packaging impact
 
@@ -267,26 +286,20 @@ Mapped to exact existing files. Format: requirement → file(s).
   contains all affected word ids. The `sets` array is redundant for
   the add-on's purposes. The spec treats `sets` as informational only.
 
-## Open technical questions
+## Resolved by research (ADRs in research.md)
 
-1. **Exact public Anki APIs for suspend/unsuspend/delete across 2.1.50+**:
-   `col.sched.suspend_cards()` vs `col.backend.suspend_cards()` vs other
-   variants. Which APIs are stable and documented across the full
-   supported version range? → feeds research-options.
-2. **Sync ordering**: should the archive phase run before the notes
-   phase (suspend first, then pull active entries), after the notes
-   phase but before audio, or after everything? Does it matter since
-   archived entries are filtered from the pull anyway?
-3. **Result count display**: exact format and placement of suspended /
-   unsuspended / deleted counts in `result_message()`. Separate section,
-   extra lines, or integrated into existing deck lines?
-4. **Tracking tag design**: the name `ga_arch_suspended` and whether it
-   should encode the entry id (e.g., `ga_arch_suspended_<id>`) for easier
-   lookup, or be a plain marker tag.
-5. **Paging strategy for the archived endpoint**: does the add-on fetch
-   all pages eagerly, or use `?since=` for delta sync? The server
-   supports both `?offset=&limit=` and `?since=`.
-6. **Set tombstone handling**: the server spec only mandates deletion
-   for global clear-all. Should set-scope tombstones ever lead to
-   deletion, or is suspension always sufficient? (Spec defaults to
-   suspension-only for set scope.)
+All six open technical questions from the previous spec version are
+resolved by the approved `research.md`:
+
+1. ~~Exact public Anki APIs~~ → ADR-1: `col.sched.suspend_cards()`,
+   `col.sched.unsuspend_cards()`, `col.remove_notes()`.
+2. ~~Sync ordering~~ → ADR-2: archive phase after notes, before audio.
+3. ~~Result count display~~ → ADR-3: dedicated "Archive" section in
+   `result_message()`, only when non-zero.
+4. ~~Tracking tag design~~ → ADR-4: plain marker `ga_arch_suspended`,
+   cross-referenced via sibling `ga_<id>` tag.
+5. ~~Paging strategy~~ → ADR-5: eager paging with `?offset=&limit=`,
+   page size 200, no `?since=` cursor. `sets`/`tombstones` from first
+   page only.
+6. ~~Set tombstone handling~~ → ADR-6: set-scope tombstones suspend
+   only; deletion gated on `scope == "global"`.
