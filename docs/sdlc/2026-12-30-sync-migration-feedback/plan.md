@@ -368,8 +368,16 @@ bump or release.
   passed and produced a valid six-file `.ankiaddon`. The real-Anki automated
   check is **PENDING** because the official wheel/runtime is unavailable, and
   the manual throwaway-collection smoke test is **PENDING**. See
-  `validation.md`; no `human_version` bump or release was made.
+  `validation.md`; the implementation itself did not bump `human_version` or
+  publish a release (see the explicit release update below).
 
 No approved product requirement was changed by the review corrections; they
 narrow destructive behavior to the approved safety constraints and make the
 filtered/blocked state visible instead of silently skipping it.
+
+## Release update
+
+After implementation, the owner explicitly requested a patch-version bump and
+a pull request. `manifest.json` `human_version` is now **`1.6.1`** (from
+`1.6.0`). This is an explicit release-request exception to the plan's original
+no-bump scope; no GitHub release has been published by this PR.

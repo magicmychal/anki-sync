@@ -4,6 +4,7 @@ Status: draft
 
 From: `plan.md` (2026-12-30, approved) · `spec.md` (approved) · `research.md` (approved)
 Branch: `sync-migration-feedback`
+Version: `1.6.1` (explicit owner release request; no GitHub release published)
 
 ## Verification ladder
 
@@ -11,7 +12,7 @@ Branch: `sync-migration-feedback`
 
 ```
 $ python3 -m pytest tests -v
-============================= 209 passed in 0.26s ==============================
+============================= 209 passed in 0.15s ==============================
 ```
 
 **Result: PASS** — 209 tests passed, including the new migration, fallback,
@@ -26,7 +27,8 @@ built dist/genau-academy-sync.ankiaddon
 
 The resulting `dist/genau-academy-sync.ankiaddon` was opened and verified to
 contain `__init__.py`, `sync.py`, `manifest.json`, and the other five expected
-root files (32,647 bytes). No package dependencies were added.
+root files (32,647 bytes). The packaged `manifest.json` contains
+`human_version: 1.6.1`. No package dependencies were added.
 
 **Result: PASS.**
 
@@ -78,13 +80,13 @@ throwaway collection before full sign-off:
 | Public Anki APIs only | Deck enumeration/rename/remove, card lookup/movement, note field access, media directory/read/write, and model persistence use public APIs. No raw SQLite or private backend modules. | Pass |
 | Destructive scope restricted | Fallback requires an attempted target-collision merge with `SyncError`/`RuntimeError`; rename-only and API/programming errors surface without deletion. Current identity and filtered descendants are revalidated before removal. | Pass |
 | Existing media protected | Destination checks use both `media.have()` and filesystem existence; old media is retained and targeted Audio-tag rewriting is used. | Pass |
-| No version bump or release | `manifest.json` `human_version`, `config.json`, and release state are unchanged. | Pass |
+| Version bump authorized | Explicit owner request bumped `human_version` from `1.6.0` to `1.6.1`; `config.json` is unchanged and no GitHub release was published. | Pass |
 
 ## Verdict
 
 **Automated unit and packaging validation: PASS.** All 209 unit tests pass and
-the `.ankiaddon` builds successfully. The independent review findings were
-addressed in commit `622859a`.
+the `.ankiaddon` builds successfully with version `1.6.1`. The independent
+review findings were addressed in commit `622859a`.
 
 **Full sign-off: PENDING.** The real-Anki automated cases and the manual
 throwaway-collection smoke test have not run because no Anki runtime is
