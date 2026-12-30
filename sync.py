@@ -336,6 +336,18 @@ def result_message(result, speed=None):
     # missing audio — the reassuring half of "audio may still be generating".
     if sum(int(d.get("skipped_audio") or 0) for d in decks):
         footer += "<br><br>Some audio is still missing — re-run the sync any time; it only fetches what is missing."
+    # anki-archive-sync (ADR-3): show archive counts only when non-zero.
+    archive = result.get("archive") or {}
+    archive_parts = []
+    if archive.get("suspended"):
+        archive_parts.append("%d suspended" % archive["suspended"])
+    if archive.get("unsuspended"):
+        archive_parts.append("%d unsuspended" % archive["unsuspended"])
+    if archive.get("deleted"):
+        archive_parts.append("%d deleted" % archive["deleted"])
+    archive_note = ""
+    if archive_parts:
+        archive_note = "<b>Archive:</b> " + ", ".join(archive_parts)
     if len(decks) == 1 and not failures:
         # Single deck: header carries the deck name, body is just the counts.
         d = decks[0]
@@ -352,7 +364,7 @@ def result_message(result, speed=None):
         header = "Sync complete."
         body = "<ul>%s</ul>" % "".join(items)
 
-    return "%s<br><br>%s<br><br>%s<br><br>%s%s" % (header, body, footer, speed_note, RESTART_NOTE)
+    return "%s<br><br>%s<br><br>%s<br><br>%s%s%s" % (header, body, footer, archive_note, speed_note, RESTART_NOTE)
 
 
 # --- the pull ---

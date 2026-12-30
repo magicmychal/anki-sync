@@ -2786,3 +2786,74 @@ class SyncAllArchiveTests(unittest.TestCase):
         self.assertTrue(any(f["deck"] == "Archive" for f in result["failures"]))
         # archive counts are all zero
         self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+
+
+# anki-archive-sync (plan task 7): result_message() archive counts display
+class ResultMessageArchiveTests(unittest.TestCase):
+    def _make_result(self, archive=None):
+        return {
+            "decks": [{
+                "deck": GLOBAL_DECK,
+                "total": 2,
+                "added": 2,
+                "updated": 0,
+                "already_present": 0,
+                "skipped_audio": 0,
+                "skipped_invalid": 0,
+            }],
+            "failures": [],
+            "archive": archive or {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0},
+        }
+
+    def test_no_archive_counts_no_archive_section(self):
+        result = self._make_result()
+        msg = sync.result_message(result)
+        self.assertNotIn("Archive:", msg)
+
+    def test_missing_archive_key_no_error(self):
+        """Old result format without the archive key should not error."""
+        result = {
+            "decks": [{
+                "deck": GLOBAL_DECK,
+                "total": 2,
+                "added": 2,
+                "updated": 0,
+                "already_present": 0,
+                "skipped_audio": 0,
+                "skipped_invalid": 0,
+            }],
+            "failures": [],
+        }
+        msg = sync.result_message(result)
+        self.assertNotIn("Archive:", msg)
+        self.assertIn("Sync complete", msg)
+
+    def test_suspended_count_shows_archive_section(self):
+        result = self._make_result({"suspended": 3, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("3 suspended", msg)
+        # Only "suspended" should appear in the Archive section
+        archive_section = msg.split("Archive:")[1]
+        self.assertNotIn("unsuspended", archive_section)
+        self.assertNotIn("deleted", archive_section)
+
+    def test_unsuspended_count_shows_archive_section(self):
+        result = self._make_result({"suspended": 0, "unsuspended": 2, "deleted": 0, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("2 unsuspended", msg)
+
+    def test_deleted_count_shows_archive_section(self):
+        result = self._make_result({"suspended": 0, "unsuspended": 0, "deleted": 1, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("1 deleted", msg)
+
+    def test_multiple_counts_all_shown(self):
+        result = self._make_result({"suspended": 3, "unsuspended": 2, "deleted": 1, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("3 suspended", msg)
+        self.assertIn("2 unsuspended", msg)
+        self.assertIn("1 deleted", msg)
