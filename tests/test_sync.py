@@ -175,12 +175,20 @@ class FakeModels:
     def add_dict(self, model):
         self.models[model["name"]] = model
 
+    def _sync_name_keys(self):
+        for key, model in list(self.models.items()):
+            if key != model["name"]:
+                del self.models[key]
+                self.models[model["name"]] = model
+
     def update_dict(self, model):
         self.saved = getattr(self, "saved", 0) + 1
         self.models[model["name"]] = model
+        self._sync_name_keys()
 
     def save(self, model=None, **kwargs):
         self.saved = getattr(self, "saved", 0) + 1
+        self._sync_name_keys()
 
 
 class FakeDecks:
@@ -436,6 +444,16 @@ class LegacyDetectionTests(unittest.TestCase):
         model = col.models.new("LL Language Stories")
         col.models.add_dict(model)
         self.assertTrue(sync.has_legacy_data(col))
+
+    def test_legacy_notetype_migration_is_idempotent(self):
+        col = FakeCollection()
+        model = col.models.new("LL Language Stories")
+        col.models.add_dict(model)
+
+        sync.migrate_notetype(col)
+
+        self.assertIsNone(col.models.by_name("LL Language Stories"))
+        self.assertFalse(sync.has_legacy_data(col))
 
     def test_legacy_deck_is_detected(self):
         col = FakeCollection()
@@ -1922,6 +1940,28 @@ class DeckFallbackTests(unittest.TestCase):
         self.assertIn("Other::Deck", col.decks.names)
         self.assertEqual({note.id for note in col.notes}, {target_note.id, unrelated_note.id})
         self.assertEqual(col.decks.remove_calls, [[old_id]])
+
+    def test_fallback_preserves_filtered_descendant(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        target_name = "genau.academy::German"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.types[child_id] = 1
+        col.decks.id(target_name)
+        self._add_note(col, model, parent_id, "ga_parent", "der Parent")
+        self._add_note(col, model, child_id, "ga_child", "der Child")
+
+        with mock.patch.object(col, "set_deck", side_effect=RuntimeError("merge failed")):
+            with self.assertRaises(RuntimeError):
+                sync.migrate_decks(col)
+
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn(target_name, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
 
     def test_unrelated_migration_error_does_not_remove_deck(self):
         col = FakeCollection()

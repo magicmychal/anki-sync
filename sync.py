@@ -1550,6 +1550,15 @@ def _fallback_failed_decks(col, failed_pairs):
         deck = col.decks.by_name(current_name)
         if deck is not None and deck.get("type", 0) != 0:
             continue
+        child_prefix = current_name + "::"
+        has_filtered_child = any(
+            name.startswith(child_prefix)
+            and (col.decks.by_name(name) or {}).get("type", 0) != 0
+            for name, _deck_id in col.decks.all_names_and_ids()
+        )
+        if has_filtered_child:
+            # Removing the parent would also remove this protected deck.
+            continue
         try:
             # This is the owner-approved destructive fallback. Revalidation
             # above is intentionally immediate and uses only public APIs.
