@@ -390,6 +390,10 @@ def main() -> None:
     media_dir11 = col11.media.dir()
     with open(os.path.join(media_dir11, legacy11), "wb") as f:
         f.write(b"legacy audio")
+    media_note11 = add_note_to_deck(col11, sync, "genau.academy::German::Media", "legacy_media_note", "der Media")
+    media_note11.tags = ["lls_legacy_media_note"]
+    media_note11["Audio"] = "[sound:lls_legacy.mp3]"
+    col11.update_note(media_note11)
     sync.migrate_notes_and_media(col11)
     if not os.path.exists(os.path.join(media_dir11, legacy11)):
         fail("media migration deleted the old file")
@@ -398,7 +402,12 @@ def main() -> None:
     with open(os.path.join(media_dir11, destination11), "rb") as f:
         if f.read() != b"legacy audio":
             fail("media migration changed the audio bytes")
-    print("case 11 ok: legacy media is copied without deleting the old file")
+    migrated_note11 = col11.get_note(media_note11.id)
+    if migrated_note11["Audio"] != "[sound:ga_legacy.mp3]":
+        fail("legacy Audio field was not updated: %r" % migrated_note11["Audio"])
+    if "ga_legacy_media_note" not in migrated_note11.tags or "lls_legacy_media_note" in migrated_note11.tags:
+        fail("legacy note tag was not migrated: %r" % migrated_note11.tags)
+    print("case 11 ok: legacy media and note are migrated without deleting the old file")
 
     print("ALL OK")
 

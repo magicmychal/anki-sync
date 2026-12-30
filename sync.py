@@ -1488,10 +1488,7 @@ def migrate_notetype(col):
     model = col.models.by_name(old_name)
     if model and model["name"] != new_name:
         model["name"] = new_name
-        if hasattr(col.models, "save"):
-            col.models.save(model)
-        elif hasattr(col.models, "update"):
-            col.models.update(model)
+        save_model(col, model)
 
 
 def _cards_in_deck(col, deck_id):
@@ -1505,6 +1502,17 @@ def _cards_in_deck(col, deck_id):
 
 def _deck_depth(name):
     return name.count("::")
+
+
+def _filtered_descendant_names(col, name):
+    """Return filtered descendants that a parent rename/removal must protect."""
+    prefix = name + "::"
+    return [
+        child_name
+        for child_name, _deck_id in col.decks.all_names_and_ids()
+        if child_name.startswith(prefix)
+        and (col.decks.by_name(child_name) or {}).get("type", 0) != 0
+    ]
 
 
 def _merge_deck_into_target(col, old_name, old_id, target_id):
@@ -1550,13 +1558,7 @@ def _fallback_failed_decks(col, failed_pairs):
         deck = col.decks.by_name(current_name)
         if deck is not None and deck.get("type", 0) != 0:
             continue
-        child_prefix = current_name + "::"
-        has_filtered_child = any(
-            name.startswith(child_prefix)
-            and (col.decks.by_name(name) or {}).get("type", 0) != 0
-            for name, _deck_id in col.decks.all_names_and_ids()
-        )
-        if has_filtered_child:
+        if _filtered_descendant_names(col, current_name):
             # Removing the parent would also remove this protected deck.
             continue
         try:
@@ -1576,9 +1578,10 @@ def migrate_decks(col):
 
     Renames are attempted shallowest-first so Anki can update descendants.
     Target collisions are merged deepest-first, with a fresh enumeration after
-    every mutation. Filtered decks are returned as unsupported and left alone.
+    every mutation. Filtered or blocked decks are returned as structured
+    migration issues and left alone.
     """
-    unsupported = []
+    issues = []
     while True:
         pairs = _legacy_deck_name_id_pairs(col)
         if not pairs:
@@ -1587,14 +1590,45 @@ def migrate_decks(col):
         for name, deck_id in pairs:
             deck = col.decks.by_name(name)
             if deck is not None and deck.get("type", 0) != 0:
-                if name not in unsupported:
-                    unsupported.append(name)
+                issue = {"deck": name, "error": "Filtered deck migration is not supported"}
+                if issue not in issues:
+                    issues.append(issue)
             else:
                 normal.append((name, deck_id))
+        # A parent rename would also rename filtered descendants. Block the
+        # outermost affected subtree and report the parent accurately.
+        blocked_roots = []
+        for name, _deck_id in sorted(normal, key=lambda pair: _deck_depth(pair[0])):
+            if any(name.startswith(root + "::") for root in blocked_roots):
+                continue
+            filtered_children = _filtered_descendant_names(col, name)
+            if filtered_children:
+                blocked_roots.append(name)
+                issue = {
+                    "deck": name,
+                    "error": "Migration blocked by filtered descendant decks: %s" % ", ".join(filtered_children),
+                }
+                if issue not in issues:
+                    issues.append(issue)
+        if blocked_roots:
+            # The parent issue names the filtered descendants; avoid duplicate
+            # child issues and keep every normal descendant in place too.
+            issues = [
+                issue for issue in issues
+                if not any(issue["deck"].startswith(root + "::") for root in blocked_roots)
+            ]
+            normal = [
+                pair for pair in normal
+                if not any(
+                    pair[0] == root or pair[0].startswith(root + "::")
+                    for root in blocked_roots
+                )
+            ]
         if not normal:
             break
 
-        failed = []
+        rename_errors = []
+        failed_merges = []
         renamed = False
         for name, deck_id in sorted(normal, key=lambda pair: _deck_depth(pair[0])):
             new_name = NEW_DECK_PREFIX + name[len(LEGACY_DECK_PREFIX):]
@@ -1605,7 +1639,7 @@ def migrate_decks(col):
             except Exception as exc:
                 # A parent rename can collide with a child target. Try the
                 # deepest collisions below before surfacing this error.
-                failed.append((name, deck_id, exc))
+                rename_errors.append((name, deck_id, exc))
                 continue
             renamed = True
             break
@@ -1622,24 +1656,29 @@ def migrate_decks(col):
                 continue
             try:
                 _merge_deck_into_target(col, name, deck_id, target_id)
-            except Exception as exc:
-                failed.append((name, deck_id, exc))
+            except (SyncError, RuntimeError) as exc:
+                # Only an attempted target-collision merge can authorize the
+                # destructive fallback. API/programming errors surface instead.
+                failed_merges.append((name, deck_id, exc))
                 continue
             merged = True
             break
         if merged:
             continue
-        if failed:
-            failed_pairs = [(name, deck_id) for name, deck_id, _exc in failed]
+        if failed_merges:
+            failed_pairs = [(name, deck_id) for name, deck_id, _exc in failed_merges]
             if _fallback_failed_decks(col, failed_pairs):
                 # Re-enumerate: a parent fallback can remove descendant decks.
                 continue
             # A stale id, a filtered deck, or a failed removal is surfaced;
             # never guess and delete something else.
-            raise failed[0][2]
+            raise failed_merges[0][2]
+        if rename_errors:
+            # A rename without an attempted merge is not a deletion signal.
+            raise rename_errors[0][2]
         # No safe operation remains; filtered decks were already returned.
         break
-    return unsupported
+    return issues
 
 
 def migrate_notes_and_media(col):
@@ -1658,16 +1697,16 @@ def migrate_notes_and_media(col):
             else:
                 new_tags.append(tag)
         note.tags = new_tags
-        if "Audio" in note and note["Audio"]:
-            note["Audio"] = note["Audio"].replace("lls_", "ga_")
+        if "Audio" in note.keys() and note["Audio"]:
+            note["Audio"] = re.sub(r"(?i)(\[sound:)lls_", r"\1ga_", note["Audio"])
         col.update_note(note)
 
     media_dir = col.media.dir()
     for filename in _legacy_media_filenames(col):
         new_filename = "ga_" + filename[4:]
-        if col.media.have(new_filename):
-            # Do not let write_data() create a _2 duplicate or overwrite an
-            # existing destination.
+        if col.media.have(new_filename) or os.path.exists(os.path.join(media_dir, new_filename)):
+            # Check both the media DB and disk: write_data() may otherwise
+            # create a _2 duplicate for an untracked but existing file.
             continue
         with open(os.path.join(media_dir, filename), "rb") as f:
             data = f.read()
@@ -1676,11 +1715,11 @@ def migrate_notes_and_media(col):
 
 
 def migrate_collection(col):
-    """Run all migrations and return unsupported filtered-deck names."""
+    """Run all migrations and return structured migration issues."""
     migrate_notetype(col)
-    unsupported = migrate_decks(col)
+    issues = migrate_decks(col)
     migrate_notes_and_media(col)
-    return unsupported
+    return issues
 
 
 def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=False, deck_totals=None):
@@ -1726,9 +1765,8 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     # for legacy collections and remains in place until migration returns.
     if has_legacy_data(col):
         emit(0, max(notes_total, 1), PHASE_MIGRATION)
-    unsupported_decks = migrate_collection(col)
-    for name in unsupported_decks or []:
-        failures.append({"deck": name, "error": "Filtered deck migration is not supported"})
+    migration_issues = migrate_collection(col)
+    failures.extend(migration_issues or [])
 
     def notes_phase(label, set_id, pull):
         nonlocal notes_done, notes_total

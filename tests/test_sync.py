@@ -143,8 +143,11 @@ class FakeNote:
     def __getitem__(self, field_name):
         return self.fields[self.model["flds"].index(next(f for f in self.model["flds"] if f["name"] == field_name))]
 
+    def keys(self):
+        return [field["name"] for field in self.model["flds"]]
+
     def __contains__(self, field_name):
-        return field_name in [field["name"] for field in self.model["flds"]]
+        return field_name in self.keys()
 
     def cards(self):
         return list(self._cards)
@@ -450,7 +453,8 @@ class LegacyDetectionTests(unittest.TestCase):
         model = col.models.new("LL Language Stories")
         col.models.add_dict(model)
 
-        sync.migrate_notetype(col)
+        with mock.patch.object(col.models, "save", side_effect=AssertionError("save should not be called")):
+            sync.migrate_notetype(col)
 
         self.assertIsNone(col.models.by_name("LL Language Stories"))
         self.assertFalse(sync.has_legacy_data(col))
@@ -514,7 +518,7 @@ class MediaMigrationTests(unittest.TestCase):
         col.models.add_dict(model)
         note = col.new_note(model)
         note.tags = ["lls_w1"]
-        note["Audio"] = "[sound:lls_w1.mp3]"
+        note["Audio"] = "lls_keep [sound:lls_w1.mp3]"
         col.add_note(note, 1)
         return col
 
@@ -532,7 +536,7 @@ class MediaMigrationTests(unittest.TestCase):
         self.assertEqual(col.media.files["lls_w1.mp3"], b"old audio")
         self.assertEqual(col.media.files["ga_w1.mp3"], b"old audio")
         self.assertEqual(col.notes[0].tags, ["ga_w1"])
-        self.assertEqual(col.notes[0]["Audio"], "[sound:ga_w1.mp3]")
+        self.assertEqual(col.notes[0]["Audio"], "lls_keep [sound:ga_w1.mp3]")
 
     def test_existing_destination_is_not_overwritten(self):
         col = self._collection_with_legacy_note()
@@ -540,7 +544,10 @@ class MediaMigrationTests(unittest.TestCase):
         col.media.files["ga_w1.mp3"] = b"existing audio"
         col.media.dir()
 
-        sync.migrate_notes_and_media(col)
+        # Model a DB-only have(): the destination exists on disk but is not
+        # tracked by the media database.
+        with mock.patch.object(col.media, "have", return_value=False):
+            sync.migrate_notes_and_media(col)
 
         self.assertEqual(col.media.files["ga_w1.mp3"], b"existing audio")
         self.assertNotIn("ga_w1_2.mp3", col.media.files)
@@ -1742,6 +1749,21 @@ class MigrationProgressTests(unittest.TestCase):
         labels = [label for kind, label in events if kind == "progress"]
         self.assertLess(labels.index(sync.PHASE_MIGRATION), labels.index(sync.PHASE_NOTES))
 
+    def test_blocked_deck_is_reported_in_sync_result(self):
+        col = FakeCollection()
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.types[child_id] = 1
+
+        _events, result = self._run_with_events(col)
+
+        self.assertTrue(any(
+            failure["deck"] == old_parent and "filtered descendant" in failure["error"]
+            for failure in result["failures"]
+        ))
+
 
 class DeckMigrationTests(unittest.TestCase):
     def _model(self, col):
@@ -1861,6 +1883,31 @@ class DeckMigrationTests(unittest.TestCase):
         self.assertEqual(len(col.notes), 4)
         self.assertEqual(col.decks.remove_calls, [[old_child_id], [old_parent_id]])
 
+    def test_parent_rename_preserves_filtered_child(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        old_normal_child = old_parent + "::Normal"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        normal_child_id = col.decks.id(old_normal_child)
+        col.decks.types[child_id] = 1
+        self._add_note(col, model, parent_id, "ga_parent", "der Parent")
+        self._add_note(col, model, child_id, "ga_child", "der Child")
+        self._add_note(col, model, normal_child_id, "ga_normal", "der Normal")
+
+        unsupported = sync.migrate_decks(col)
+
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn(old_normal_child, col.decks.names)
+        self.assertEqual(len(unsupported), 1)
+        self.assertEqual(unsupported[0]["deck"], old_parent)
+        self.assertIn("filtered descendant", unsupported[0]["error"])
+        self.assertEqual(col.decks.rename_calls, [])
+        self.assertEqual(col.decks.remove_calls, [])
+
     def test_filtered_deck_is_left_untouched_and_reported(self):
         col = FakeCollection()
         model = self._model(col)
@@ -1871,7 +1918,7 @@ class DeckMigrationTests(unittest.TestCase):
 
         unsupported = sync.migrate_decks(col)
 
-        self.assertEqual(unsupported, [old_name])
+        self.assertEqual(unsupported, [{"deck": old_name, "error": "Filtered deck migration is not supported"}])
         self.assertIn(old_name, col.decks.names)
         self.assertEqual({card.did for card in note.cards()}, {old_id})
         self.assertEqual(col.decks.rename_calls, [])
@@ -1899,7 +1946,7 @@ class DeckFallbackTests(unittest.TestCase):
         col.add_note(note, deck_id)
         return note
 
-    def test_failed_rename_and_merge_removes_only_old_deck(self):
+    def test_rename_failure_without_target_does_not_remove_deck(self):
         col = FakeCollection()
         model = self._model(col)
         old_parent = "Language Skill Up::German"
@@ -1909,16 +1956,33 @@ class DeckFallbackTests(unittest.TestCase):
         unrelated_id = col.decks.id("Other::Deck")
         self._add_note(col, model, parent_id, "ga_parent", "der Parent")
         self._add_note(col, model, child_id, "ga_child", "der Child")
-        unrelated_note = self._add_note(col, model, unrelated_id, "ga_other", "der Andere")
+        self._add_note(col, model, unrelated_id, "ga_other", "der Andere")
 
         with mock.patch.object(col.decks, "rename", side_effect=RuntimeError("rename failed")):
-            sync.migrate_decks(col)
+            with self.assertRaises(RuntimeError):
+                sync.migrate_decks(col)
 
-        self.assertNotIn(old_parent, col.decks.names)
-        self.assertNotIn(old_child, col.decks.names)
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
         self.assertIn("Other::Deck", col.decks.names)
-        self.assertEqual([note.id for note in col.notes], [unrelated_note.id])
-        self.assertEqual(col.decks.remove_calls, [[child_id], [parent_id]])
+        self.assertEqual(len(col.notes), 3)
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_merge_api_error_does_not_remove_deck(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        target_name = "genau.academy::German"
+        old_id = col.decks.id(old_name)
+        col.decks.id(target_name)
+        self._add_note(col, model, old_id, "ga_old", "der Alte")
+
+        with mock.patch.object(col, "set_deck", side_effect=TypeError("bad API signature")):
+            with self.assertRaises(TypeError):
+                sync.migrate_decks(col)
+
+        self.assertIn(old_name, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
 
     def test_fallback_preserves_target_and_unrelated_decks(self):
         col = FakeCollection()
@@ -1954,10 +2018,13 @@ class DeckFallbackTests(unittest.TestCase):
         self._add_note(col, model, parent_id, "ga_parent", "der Parent")
         self._add_note(col, model, child_id, "ga_child", "der Child")
 
-        with mock.patch.object(col, "set_deck", side_effect=RuntimeError("merge failed")):
-            with self.assertRaises(RuntimeError):
-                sync.migrate_decks(col)
+        with mock.patch.object(col, "set_deck", side_effect=RuntimeError("merge failed")) as set_deck:
+            unsupported = sync.migrate_decks(col)
 
+        set_deck.assert_not_called()
+        self.assertEqual(len(unsupported), 1)
+        self.assertEqual(unsupported[0]["deck"], old_parent)
+        self.assertIn("filtered descendant", unsupported[0]["error"])
         self.assertIn(old_parent, col.decks.names)
         self.assertIn(old_child, col.decks.names)
         self.assertIn(target_name, col.decks.names)
