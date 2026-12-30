@@ -1,6 +1,6 @@
 # Plan: migration feedback, deck fallback, and archived-note summary
 
-Status: draft
+Status: approved
 
 Branch for all implementation commits: `sync-migration-feedback`
 
