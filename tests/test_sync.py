@@ -3157,6 +3157,57 @@ class ApplyArchiveSignalTests(unittest.TestCase):
                 self.assertTrue(card.suspended)
             self.assertIn("ga_arch_suspended", note.tags)
 
+    def test_archived_note_with_multiple_cards_counts_once(self):
+        col = self._make_col_with_notes(["w1"])
+        note = col.notes[0]
+        first_card = note.cards()[0]
+        note._cards.append(FakeCard(col._next_id, first_card.did, ord=1))
+        col._next_id += 1
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+
+        result = sync.apply_archive_signal(col, payload)
+
+        self.assertEqual(len(note.cards()), 2)
+        self.assertEqual(result["archived_notes"], 1)
+        self.assertTrue(all(card.suspended for card in note.cards()))
+
+    def test_multiple_archived_notes_count_unique_notes(self):
+        col = self._make_col_with_notes(["w1", "w2"])
+        payload = {
+            "sets": [],
+            "words": [
+                {"id": "w1", "setId": None, "archivedAt": 1234},
+                {"id": "w2", "setId": None, "archivedAt": 1234},
+            ],
+            "tombstones": [],
+            "total": 2,
+        }
+
+        result = sync.apply_archive_signal(col, payload)
+
+        self.assertEqual(result["archived_notes"], 2)
+
+    def test_duplicate_archive_entries_count_note_once(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [
+                {"id": "w1", "setId": None, "archivedAt": 1234},
+                {"id": "w1", "setId": None, "archivedAt": 1234},
+            ],
+            "tombstones": [],
+            "total": 2,
+        }
+
+        result = sync.apply_archive_signal(col, payload)
+
+        self.assertEqual(result["archived_notes"], 1)
+
     def test_manual_unsuspend_resuspended_on_next_archive_processing(self):
         """AC9: user manually unsuspends a card, but the next archive
         processing re-suspends it (the add-on enforces archive state)."""
@@ -3294,7 +3345,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
         self.assertEqual(result["failures"], [])
         self.assertIn("archive", result)
-        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0})
         # existing behavior: notes were created
         self.assertEqual(len(col.notes), 2)
 
@@ -3321,6 +3372,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         self.assertEqual(result["archive"]["suspended"], 1)
         self.assertEqual(result["archive"]["deleted"], 0)
         self.assertEqual(result["archive"]["unsuspended"], 0)
+        self.assertEqual(result["archive"]["archived_notes"], 1)
         # g1's cards are suspended
         g1_note = next(n for n in col.notes if "ga_g1" in n.tags)
         for card in g1_note.cards():
@@ -3347,6 +3399,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
         self.assertEqual(result["archive"]["deleted"], 1)
         self.assertEqual(result["archive"]["suspended"], 0)
+        self.assertEqual(result["archive"]["archived_notes"], 0)
         self.assertEqual(len(col.notes), 1)  # g1 deleted, g2 remains
 
     def test_restored_entry_unsuspended(self):
@@ -3391,7 +3444,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         # The archive failure should be logged
         self.assertTrue(any(f["deck"] == "Archive" for f in result["failures"]))
         # archive counts are all zero
-        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0})
 
     def test_ac1a_fields_not_updated_while_archived(self):
         """AC1a: re-sync while entry remains archived; note fields are
@@ -3545,6 +3598,31 @@ class ResultMessageArchiveTests(unittest.TestCase):
         msg = sync.result_message(result)
         self.assertIn("Archive:", msg)
         self.assertIn("1 deleted", msg)
+
+    def test_zero_archived_notes_omits_label(self):
+        result = self._make_result({
+            "suspended": 0, "unsuspended": 0, "deleted": 0,
+            "skipped": 0, "archived_notes": 0,
+        })
+        msg = sync.result_message(result)
+        self.assertNotIn("notes archived", msg)
+
+    def test_old_result_without_archived_notes_is_compatible(self):
+        result = self._make_result({"suspended": 1, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("1 suspended", msg)
+        self.assertNotIn("notes archived", msg)
+
+    def test_existing_archive_labels_remain(self):
+        result = self._make_result({
+            "suspended": 3, "unsuspended": 2, "deleted": 1,
+            "skipped": 0, "archived_notes": 4,
+        })
+        msg = sync.result_message(result)
+        self.assertIn("3 suspended", msg)
+        self.assertIn("2 unsuspended", msg)
+        self.assertIn("1 deleted", msg)
+        self.assertIn("4 notes archived", msg)
 
     def test_multiple_counts_all_shown(self):
         result = self._make_result({"suspended": 3, "unsuspended": 2, "deleted": 1, "skipped": 0})

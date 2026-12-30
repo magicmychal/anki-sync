@@ -316,8 +316,26 @@ def result_message(result, speed=None):
     else:
         decks = [result]
         failures = []
+    # anki-archive-sync (ADR-3): show archive counts only when non-zero.
+    # Use .get() for archived_notes so older result objects remain compatible.
+    archive = result.get("archive") or {}
+    archive_parts = []
+    if archive.get("suspended"):
+        archive_parts.append("%d suspended" % archive["suspended"])
+    if archive.get("unsuspended"):
+        archive_parts.append("%d unsuspended" % archive["unsuspended"])
+    if archive.get("deleted"):
+        archive_parts.append("%d deleted" % archive["deleted"])
+    if archive.get("archived_notes"):
+        archive_parts.append("%d notes archived" % archive["archived_notes"])
+    archive_note = ""
+    if archive_parts:
+        archive_note = "<b>Archive:</b> " + ", ".join(archive_parts)
     if not failures and all(d["total"] == 0 for d in decks):
-        return "Nothing to sync — your glossary is empty.<br><br>" + RESTART_NOTE
+        empty_message = "Nothing to sync — your glossary is empty.<br><br>"
+        if archive_note:
+            empty_message += archive_note + "<br><br>"
+        return empty_message + RESTART_NOTE
 
     items = []
     for d in decks:
@@ -337,18 +355,6 @@ def result_message(result, speed=None):
     # missing audio — the reassuring half of "audio may still be generating".
     if sum(int(d.get("skipped_audio") or 0) for d in decks):
         footer += "<br><br>Some audio is still missing — re-run the sync any time; it only fetches what is missing."
-    # anki-archive-sync (ADR-3): show archive counts only when non-zero.
-    archive = result.get("archive") or {}
-    archive_parts = []
-    if archive.get("suspended"):
-        archive_parts.append("%d suspended" % archive["suspended"])
-    if archive.get("unsuspended"):
-        archive_parts.append("%d unsuspended" % archive["unsuspended"])
-    if archive.get("deleted"):
-        archive_parts.append("%d deleted" % archive["deleted"])
-    archive_note = ""
-    if archive_parts:
-        archive_note = "<b>Archive:</b> " + ", ".join(archive_parts)
     if len(decks) == 1 and not failures:
         # Single deck: header carries the deck name, body is just the counts.
         d = decks[0]
@@ -943,25 +949,26 @@ def apply_archive_signal(col, archived_payload):
     - sets array: informational only (server cascades to words)
 
     All entry ids are validated with sanitize_entry_id() before use.
-    Returns {"suspended": n, "deleted": n, "skipped": n}.
+    Returns {"suspended": n, "deleted": n, "skipped": n,
+    "archived_notes": n}, where archived_notes counts unique notes.
     """
-    result = {"suspended": 0, "deleted": 0, "skipped": 0}
+    result = {"suspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0}
+    archived_note_ids = set()
     payload = archived_payload or {}
 
     def _suspend_by_entry_id(entry_id):
-        """Find notes by ga_<id> or lls_<id> tag, suspend cards, add
-        tracking tag. Returns True if a note was found, False otherwise."""
+        """Suspend the matching note and return its id set, or an empty set."""
         tag = "ga_%s" % entry_id
         old_tag = "lls_%s" % entry_id
         note_ids = col.find_notes("tag:%s" % tag) or col.find_notes("tag:%s" % old_tag)
         if not note_ids:
-            return False
+            return set()
         note = col.get_note(note_ids[0])
         suspend_note_cards(col, note)
         if ARCHIVE_SUSPEND_TAG not in note.tags:
             note.tags = note.tags + [ARCHIVE_SUSPEND_TAG]
             col.update_note(note)
-        return True
+        return {note_ids[0]}
 
     # words: suspend cards + tracking tag
     for entry in payload.get("words") or []:
@@ -974,8 +981,10 @@ def apply_archive_signal(col, archived_payload):
         except SyncError:
             result["skipped"] += 1
             continue
-        if _suspend_by_entry_id(entry_id):
+        suspended_ids = _suspend_by_entry_id(entry_id)
+        if suspended_ids:
             result["suspended"] += 1
+            archived_note_ids.update(suspended_ids)
         else:
             result["skipped"] += 1
 
@@ -998,13 +1007,16 @@ def apply_archive_signal(col, archived_payload):
             else:
                 result["skipped"] += 1
         elif scope and scope.startswith("set:"):
-            if _suspend_by_entry_id(entry_id):
+            suspended_ids = _suspend_by_entry_id(entry_id)
+            if suspended_ids:
                 result["suspended"] += 1
+                archived_note_ids.update(suspended_ids)
             else:
                 result["skipped"] += 1
         else:
             result["skipped"] += 1
 
+    result["archived_notes"] = len(archived_note_ids)
     return result
 
 
@@ -1768,7 +1780,7 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     # entries, unsuspends restored ones, deletes notes for global
     # clear-all tombstones. A 404 (old server) or any SyncError skips
     # the archive phase without aborting the sync.
-    archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0}
+    archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0}
     try:
         archived_payload = pull_archived_all(
             server_url, token, timeout=timeout, opener=opener, addon_version=addon_version,
@@ -1779,6 +1791,7 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
             archive_result["suspended"] = applied["suspended"]
             archive_result["deleted"] = applied["deleted"]
             archive_result["skipped"] = applied["skipped"]
+            archive_result["archived_notes"] = applied.get("archived_notes", 0)
             archive_result["unsuspended"] = unsuspended
     except (TokenInvalidError, TokenExpiredError):
         raise  # token errors always propagate
