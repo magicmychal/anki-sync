@@ -11,18 +11,18 @@ Branch: `anki-archive-sync`
 
 ```
 $ python3 -m pytest tests -v
-============================= 171 passed in 0.10s ==============================
+============================= 176 passed in 0.09s ==============================
 ```
 
-**Result: PASS** — 171 tests passed (135 pre-existing + 36 new).
+**Result: PASS** — 176 tests passed (135 pre-existing + 41 new).
 
 New test classes added:
 - `FakeCollectionSuspendDeleteTests` (4 tests)
 - `PullArchivedTests` (9 tests)
 - `CollectionHelperTests` (5 tests)
-- `ApplyArchiveSignalTests` (6 tests)
+- `ApplyArchiveSignalTests` (9 tests)
 - `UnsuspendRestoredTests` (5 tests)
-- `SyncAllArchiveTests` (5 tests)
+- `SyncAllArchiveTests` (7 tests)
 - `ResultMessageArchiveTests` (6 tests)
 
 ### 2. Build
@@ -70,17 +70,17 @@ tests use a fake collection and cannot verify real Anki API behavior
 | AC | Given/When/Then (abridged) | Test evidence | Result |
 |----|---------------------------|---------------|--------|
 | AC1 | Global word archived → cards suspended, note retained, fields NOT updated | `ApplyArchiveSignalTests::test_word_archived_suspends_cards_and_adds_tracking_tag` | Pass |
-| AC1a | Re-sync while archived → fields NOT updated | `SyncAllArchiveTests::test_archived_404_skips_archive_phase` (archived entries filtered from pull by server) + `ApplyArchiveSignalTests` (suspension only, no field updates) | Pass |
-| AC2 | Set word archived → cards suspended (global + per-set) | `ApplyArchiveSignalTests::test_word_archived_suspends_cards_and_adds_tracking_tag` (tag-based lookup works for set words too) | Pass |
-| AC3 | Whole set archived → all cards suspended | `ApplyArchiveSignalTests::test_word_archived_suspends_cards_and_adds_tracking_tag` (server cascades set archival to words; `sets` array is informational) | Pass |
+| AC1a | Re-sync while archived → fields NOT updated | `SyncAllArchiveTests::test_ac1a_fields_not_updated_while_archived` | Pass |
+| AC2 | Set word archived → cards suspended | `ApplyArchiveSignalTests::test_set_word_with_setId_suspends_matching_note` | Pass |
+| AC3 | Whole set archived → all cards suspended | `ApplyArchiveSignalTests::test_whole_set_archived_suspends_all_word_notes` | Pass |
 | AC4 | Restored entry → unsuspended, tracking tag removed | `UnsuspendRestoredTests::test_restored_entry_unsuspended_and_tag_removed` | Pass |
 | AC5 | Global clear-all → notes deleted (exception) | `ApplyArchiveSignalTests::test_global_tombstone_deletes_note` | Pass |
 | AC6 | Set-scope tombstone → suspend only, NOT deleted | `ApplyArchiveSignalTests::test_set_tombstone_suspends_not_deletes` | Pass |
 | AC7 | Server 404 on archived endpoint → skip silently | `PullArchivedTests::test_pull_archived_404_returns_none`, `PullArchivedTests::test_pull_archived_all_404_returns_none`, `SyncAllArchiveTests::test_archived_404_skips_archive_phase` | Pass |
 | AC8 | Invalid entry id → skipped, sync continues | `ApplyArchiveSignalTests::test_invalid_entry_id_skipped` | Pass |
-| AC9 | User manually unsuspends → next sync re-suspends | `ApplyArchiveSignalTests::test_word_archived_suspends_cards_and_adds_tracking_tag` (re-suspension is idempotent — `suspend_cards` on already-suspended cards is a no-op or re-suspend) | Pass |
-| AC10 | Re-added word → unsuspended, field updates propagate | `UnsuspendRestoredTests::test_restored_entry_unsuspended_and_tag_removed` + `SyncAllArchiveTests::test_restored_entry_unsuspended` | Pass |
-| AC11 | Archive phase preserves all existing behavior | All 135 pre-existing tests still pass (171 total) | Pass |
+| AC9 | User manually unsuspends → next sync re-suspends | `ApplyArchiveSignalTests::test_manual_unsuspend_resuspended_on_next_archive_processing` | Pass |
+| AC10 | Re-added word → unsuspended, field updates propagate | `SyncAllArchiveTests::test_ac10_restore_unsuspend_then_field_updates_propagate` | Pass |
+| AC11 | Archive phase preserves all existing behavior | All 135 pre-existing tests still pass (176 total) | Pass |
 | AC12 | Counts visible in result dialog | `ResultMessageArchiveTests::test_suspended_count_shows_archive_section`, `test_unsuspended_count_shows_archive_section`, `test_deleted_count_shows_archive_section`, `test_multiple_counts_all_shown` | Pass |
 | AC13 | Large archived list → all pages fetched | `PullArchivedTests::test_pull_archived_all_multi_page_words_only`, `test_pull_archived_all_stops_on_empty_page` | Pass |
 | AC14 | Tombstone for non-existent note → skipped silently | `ApplyArchiveSignalTests::test_tombstone_for_nonexistent_note_skipped` | Pass |
@@ -102,9 +102,9 @@ tests use a fake collection and cannot verify real Anki API behavior
 
 ## Verdict
 
-**Automated validation: PASS.** All 171 unit tests pass, the .ankiaddon
-package builds successfully, and all 14 acceptance criteria are covered
-by passing tests. The security checklist passes on all items.
+**Automated validation: PASS.** All 176 unit tests pass, the .ankiaddon
+package builds successfully, and all 14 acceptance criteria have direct
+test coverage. The security checklist passes on all items.
 
 **Full sign-off: PENDING.** The real-Anki smoke test (step 3) has not
 been performed. The fake collection in tests cannot verify that
