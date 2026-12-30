@@ -64,14 +64,14 @@ after renames so a parent removal cannot strand unmerged children. Fallback
 removal is permitted only after both rename and merge fail, and only for the
 old deck.
 
-**Safety issue requiring owner review:** Anki 2.1.50's
+**Owner-confirmed destructive semantics:** Anki 2.1.50's
 [`remove_decks_and_child_decks()`](https://raw.githubusercontent.com/ankitects/anki/2.1.50/rslib/src/decks/remove.rs)
 deletes all cards in a normal deck and its child decks, then removes orphaned
-notes. Thus `col.decks.remove([old_id])` is not metadata-only removal. If
-AC4 is intended to preserve the old deck's notes/cards/media, the spec must
-be corrected and a different fallback is required. If the owner intends the
-old set's contents to be deleted as part of the approved fallback, that
-semantics must be recorded explicitly before implementation.
+notes. Thus `col.decks.remove([old_id])` is not metadata-only removal. The
+owner explicitly confirmed that the fallback may delete the old set's cards,
+descendant decks, and orphaned notes. The target/new deck and unrelated data
+remain protected; this destructive behavior must be tested and called out in
+validation.
 
 **Consequences:** The implementation must not pass a deck-name string to
 `rename()`, must not use raw SQL, and must test target collisions and nested
@@ -116,18 +116,21 @@ invoke a migration or media write.
 
 **Consequences:** The fake collection must implement the same public surface
 used by the detector, and the real-Anki regression check must cover media
-detection. The plan must replace the current `media.files()`/`read_data()`
-assumption with a 2.1.50-compatible stdlib/public-API approach if media
-migration remains in scope.
+detection. The owner confirmed that media migration may use `media.dir()`
+with stdlib file reads and `media.write_data()`; the plan must replace the
+current `media.files()`/`read_data()` assumption with that compatible approach.
 
-## Spec corrections and owner review
+## Owner decisions incorporated
 
-1. **AC4 fallback semantics:** confirm whether removing the old deck may also
-   remove its cards, child decks, and orphaned notes. The current wording
-   must not be interpreted as metadata-only removal.
-2. **Media compatibility:** confirm that the planned media migration may use
-   `media.dir()` plus stdlib file reads and `media.write_data()`, rather than
-   the unavailable 2.1.50 `media.files()`/`read_data()` methods.
+1. **AC4 fallback semantics:** approved — the old deck's cards, descendant
+   decks, and orphaned notes may be deleted by the fallback. The spec now
+   states this explicitly and still protects the target/new deck and
+   unrelated data.
+2. **Media compatibility:** approved — the plan may use `media.dir()` with
+   stdlib file reads and `media.write_data()` instead of the unavailable
+   Anki 2.1.50 `media.files()`/`read_data()` methods.
 
-No application code was edited. The next stage is plan-implementation only
-after this research and any required spec corrections are approved.
+The spec was changed after its earlier approval and is returned to **draft**
+for re-approval. No application code was edited. The next stage is
+plan-implementation only after this research and the changed spec are
+approved.

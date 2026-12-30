@@ -1,6 +1,6 @@
 # Spec: Migration progress, deck fallback, and archived-note summary
 
-From: `intent.md` (2026-12-30, approved) · Status: approved
+From: `intent.md` (2026-12-30, approved) · Status: draft
 
 ## Acceptance criteria
 
@@ -18,8 +18,10 @@ with Pass/Fail and evidence.
   runs, **Then** it becomes the corresponding `genau.academy::` deck, its
   notes/cards/media are preserved, and no duplicate old set remains.
 - AC4 — **Given** renaming or merging the old deck cannot be completed, **When**
-  the approved fallback runs, **Then** only that old deck is removed; the new
-  deck and unrelated decks/notes/cards/media are preserved. This is the
+  the approved fallback runs, **Then** only that old deck, its descendant
+  decks, and their cards/orphaned notes may be removed; the target/new deck
+  and unrelated decks/notes/cards/media are preserved. The owner explicitly
+  confirmed that deleting the old set's contents is allowed. This is the
   owner-approved exception to the never-delete rule.
 - AC5 — **Given** a migration error occurs outside deck rename/merge fallback,
   **When** the sync handles it, **Then** the error is surfaced and the fallback
@@ -42,7 +44,12 @@ Mapped to exact existing files in the add-on repo.
 
 - Add a read-only legacy-data detector in `sync.py` that checks the existing
   legacy notetype, `Language Skill Up::` deck prefix, `lls_` note tags, and
-  `lls_*.mp3` media without modifying the collection.
+  `lls_*.mp3` media without modifying the collection. Use `media.dir()` with
+  Python stdlib directory listing for media detection; do not rely on
+  `media.files()` or `media.read_data()`, which are not available in Anki
+  2.1.50. If media migration remains in scope, read old files through
+  `media.dir()` with stdlib file I/O and write replacements with
+  `media.write_data()`.
 - `sync_all()` must run that detector before `migrate_collection()`. When it
   returns true, emit a phase callback labelled **Migration in progress…**
   before migration starts; when false, emit no migration label.
@@ -61,13 +68,16 @@ Mapped to exact existing files in the add-on repo.
   preserve notes, cards, and media. If the target deck already exists, merge
   into it rather than creating a duplicate old set.
 - Fallback removal is allowed only after rename and merge both fail. It must
-  be limited to the old deck and must never remove the target/new deck or
-  unrelated data. Other migration errors must not trigger fallback deletion.
+  be limited to the old deck and its descendants and must never remove the
+  target/new deck or unrelated data. The owner confirmed that this fallback
+  may delete the old deck's cards, descendant decks, and orphaned notes;
+  this destructive behavior must be tested and called out in validation.
+  Other migration errors must not trigger fallback deletion.
 - Extend the fake collection only with the public API surface needed by these
   tests; do not use private Anki modules.
 - Add a real-collection regression case for old-deck rename/merge and the
-  fallback path in `tools/anki-addon-check/sync_check.py` when the public API
-  sequence is confirmed.
+  destructive fallback path in `tools/anki-addon-check/sync_check.py`, following
+  research ADR-1.
 
 ### Archived-note result — `sync.py`, `tests/test_sync.py`
 
@@ -85,7 +95,9 @@ Mapped to exact existing files in the add-on repo.
 - Server endpoints: **none**.
 - Anki APIs: existing progress callback and archive scheduler/note APIs remain;
   deck rename/merge/remove calls must use only public, documented APIs compatible
-  with Anki 2.1.50+. The exact merge/remove sequence is an open research item.
+  with Anki 2.1.50+. The sequence is specified by research ADR-1: rename with a
+  deck object/id, move cards with `col.set_deck()` for collisions, and use
+  narrowly scoped deck removal only for the approved fallback.
 
 ## Config changes
 
@@ -130,17 +142,22 @@ Mapped to exact existing files in the add-on repo.
 ## Flagged concerns
 
 - **Owner-approved deletion exception**: removing an old deck after a failed
-  rename/merge is an explicit exception to the add-on's normal never-delete
-  invariant. It must be narrowly scoped, tested, and called out in validation;
-  it must never affect the new deck or unrelated data.
+  rename/merge, including its descendants, cards, and orphaned notes, is an
+  explicit exception to the add-on's normal never-delete invariant. It must be
+  narrowly scoped, tested, and called out in validation; it must never affect
+  the target/new deck or unrelated data.
 - **Current deck API risk**: `migrate_decks()` currently passes a deck-name
   string to `col.decks.rename()`. Real-Anki verification is required before
   claiming the old-set migration is fixed.
 
-## Open technical questions
+## Resolved by research
 
-1. What exact public Anki API sequence safely renames or merges decks and, only
-   after both fail, removes the old deck on Anki 2.1.50+? How are target-name
-   collisions handled?
-2. Which public collection APIs are the smallest reliable way to detect all
-   supported legacy data without running the migrations?
+1. **Deck migration:** ADR-1 specifies public deck enumeration and rename with
+   a deck object/id, card moves through `col.set_deck()` for target
+   collisions, and narrowly scoped fallback removal. The owner confirmed that
+   fallback removal may delete the old deck's descendants, cards, and
+   orphaned notes.
+2. **Legacy detection:** ADR-2 specifies read-only notetype, deck, tag, and
+   media probes. Media detection uses `media.dir()` with Python stdlib;
+   media migration uses stdlib reads and `media.write_data()` rather than
+   the unavailable Anki 2.1.50 `media.files()`/`read_data()` methods.
