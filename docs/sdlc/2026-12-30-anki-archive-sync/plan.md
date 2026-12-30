@@ -234,10 +234,6 @@ def apply_archive_signal(col, archived_payload):
     - sets array: informational only (server cascades to words)
 
     Returns {"suspended": n, "deleted": n, "skipped": n}.
-    NOTE: The approved spec lists "unsuspended" in this return shape, but
-    unsuspend_restored() is a separate function (Task 5) that returns the
-    unsuspended count. sync_all() merges both. This is a SPEC CORRECTION
-    flagged for owner review — see "Spec corrections" below.
     """
 ```
 
@@ -403,20 +399,6 @@ Then include `archive_note` in the final return string (after the footer, before
 **Commit:** `Show archive counts in sync result message`
 
 ---
-
-## Spec corrections (flagged for owner review)
-
-1. **`apply_archive_signal()` return shape** — The approved spec (line 98) states
-   `apply_archive_signal()` returns `{"suspended": n, "unsuspended": n, "deleted": n, "skipped": n}`.
-   However, the spec also defines `unsuspend_restored()` as a separate function
-   (line 99) that returns the unsuspended count, and `sync_all()` (line 118)
-   calls both functions and merges counts. Including `unsuspended` in
-   `apply_archive_signal()`'s return would cause double-counting.
-   **Proposed correction:** `apply_archive_signal()` should return
-   `{"suspended": n, "deleted": n, "skipped": n}` (without `unsuspended`).
-   `unsuspend_restored()` returns the unsuspended count separately.
-   `sync_all()` merges both into the `archive` result dict.
-   The plan implements this corrected shape.
 
 ## What this could break
 

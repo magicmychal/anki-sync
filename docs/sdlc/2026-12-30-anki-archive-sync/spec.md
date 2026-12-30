@@ -1,6 +1,6 @@
 # Spec: Add-on consumption of server archive/restore signals
 
-From: `intent.md` (2026-12-30, draft — re-approval pending) · Status: draft
+From: `intent.md` (2026-12-30, approved) · Status: draft
 
 ## Acceptance criteria
 
@@ -95,7 +95,7 @@ Mapped to exact existing files. Format: requirement → file(s).
     by `tag:ga_<entryId>` and **delete** the notes (exception to
     never-delete). For `scope == "set:<setId>"`: suspend only, do not
     delete.
-  - Returns `{"suspended": n, "unsuspended": n, "deleted": n, "skipped": n}`.
+  - Returns `{"suspended": n, "deleted": n, "skipped": n}`.
 - **`unsuspend_restored(col, archived_payload)`** — `sync.py`.
   Find all notes carrying the tracking tag `ga_arch_suspended`. For each,
   extract the entry id from its `ga_<id>` tag. If that id is NOT in the
