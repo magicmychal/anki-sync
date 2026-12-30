@@ -123,22 +123,38 @@ def pull_archived(server_url, token, timeout=120, opener=None, addon_version=Non
 - Other HTTP errors → `_http_sync_error(e)`
 - URLError → `SyncError("Could not reach the server: %s" % e.reason)`
 
-`pull_archived_all()` — eager paging (ADR-5):
+`pull_archived_all()` — eager paging (ADR-5). **The server paginates the `words` list only.** `sets` and `tombstones` are taken from the FIRST page only (they are not paginated — if the server repeats them on subsequent pages, they are ignored after the first). Only `words` accumulates across pages. Stop condition: accumulated word count >= `total` (where `total` is the total word count reported by the server).
+
 ```python
 def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200):
     """Fetch ALL pages of the archived endpoint. Returns merged payload
-    {sets, words, tombstones, total} or None on 404."""
+    {sets, words, tombstones, total} or None on 404.
+
+    Pagination semantics:
+    - `sets` and `tombstones` are taken from the FIRST page only.
+      Subsequent pages' sets/tombstones arrays are ignored.
+    - `words` accumulates across all pages.
+    - Stop when: len(accumulated_words) >= total, or a page returns no words,
+      or total is None (no paging support — single response is complete).
+    """
 ```
-- Loop: call `pull_archived()` with `offset`, `limit=page_size`
-- Accumulate `sets`, `words`, `tombstones` arrays across pages
-- Stop when: `total` is None (no paging support), or page is empty, or
-  `len(accumulated) >= total`
-- Return `None` immediately if first call returns `None` (404)
+
+Algorithm:
+1. First call: `pull_archived(offset=0, limit=page_size)`. If `None` (404), return `None`.
+2. Take `sets` and `tombstones` from the first response only.
+3. Accumulate `words` from the first response.
+4. If `total` is None or `len(words) >= total` or the page returned no words, stop.
+5. Otherwise, loop: `pull_archived(offset=len(accumulated_words), limit=page_size)`,
+   accumulate `words` only (ignore `sets`/`tombstones` from subsequent pages).
+6. Stop when: `len(accumulated_words) >= total`, or a page returns no words.
+7. Return `{sets, words, tombstones, total}` with the first page's `sets`/`tombstones`
+   and all accumulated `words`.
 
 **Verify:**
 - RED: Write tests using a mock `opener` that returns canned responses:
   - Single page (total <= limit) → returns payload
-  - Multi-page (total > limit) → fetches all pages, merges correctly
+  - Multi-page words (total > limit) → fetches all pages, accumulates only `words`
+  - Multi-page with repeated `sets`/`tombstones` on subsequent pages → only first page's `sets`/`tombstones` are kept, no duplicates
   - 404 → returns None
   - 401 → raises TokenInvalidError
   - Invalid entry id in response → skipped (sanitize_entry_id)
@@ -218,6 +234,10 @@ def apply_archive_signal(col, archived_payload):
     - sets array: informational only (server cascades to words)
 
     Returns {"suspended": n, "deleted": n, "skipped": n}.
+    NOTE: The approved spec lists "unsuspended" in this return shape, but
+    unsuspend_restored() is a separate function (Task 5) that returns the
+    unsuspended count. sync_all() merges both. This is a SPEC CORRECTION
+    flagged for owner review — see "Spec corrections" below.
     """
 ```
 
@@ -383,6 +403,20 @@ Then include `archive_note` in the final return string (after the footer, before
 **Commit:** `Show archive counts in sync result message`
 
 ---
+
+## Spec corrections (flagged for owner review)
+
+1. **`apply_archive_signal()` return shape** — The approved spec (line 98) states
+   `apply_archive_signal()` returns `{"suspended": n, "unsuspended": n, "deleted": n, "skipped": n}`.
+   However, the spec also defines `unsuspend_restored()` as a separate function
+   (line 99) that returns the unsuspended count, and `sync_all()` (line 118)
+   calls both functions and merges counts. Including `unsuspended` in
+   `apply_archive_signal()`'s return would cause double-counting.
+   **Proposed correction:** `apply_archive_signal()` should return
+   `{"suspended": n, "deleted": n, "skipped": n}` (without `unsuspended`).
+   `unsuspend_restored()` returns the unsuspended count separately.
+   `sync_all()` merges both into the `archive` result dict.
+   The plan implements this corrected shape.
 
 ## What this could break
 
