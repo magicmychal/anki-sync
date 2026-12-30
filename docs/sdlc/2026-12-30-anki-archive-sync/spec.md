@@ -1,6 +1,6 @@
 # Spec: Add-on consumption of server archive/restore signals
 
-From: `intent.md` (2026-12-30, approved) · Status: draft
+From: `intent.md` (2026-12-30, approved) · Status: approved
 
 ## Acceptance criteria
 

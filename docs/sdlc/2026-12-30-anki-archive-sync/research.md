@@ -1,6 +1,6 @@
 # Research: Open technical questions for anki-archive-sync
 
-Status: draft
+Status: approved
 
 From: `spec.md` (2026-12-30, approved) · One ADR per open technical question.
 Every factual API/version claim carries an inline source link that was opened

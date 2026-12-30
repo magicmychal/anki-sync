@@ -1,6 +1,6 @@
 # Plan: Add-on consumption of server archive/restore signals
 
-Status: draft
+Status: approved
 
 From: `spec.md` (2026-12-30, approved) · `research.md` (approved) · `intent.md` (approved)
 

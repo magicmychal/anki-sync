@@ -1,6 +1,6 @@
 # Intent: Companion add-on change for server archive/restore signals
 
-Author: Michal Pawlicki · Date: 2026-12-30 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-30 · Status: approved
 
 ## Problem
 
