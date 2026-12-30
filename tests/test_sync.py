@@ -120,6 +120,7 @@ class FakeCard:
         self.id = card_id
         self.did = did
         self.ord = ord
+        self.suspended = False
 
 
 class FakeNote:
@@ -204,6 +205,27 @@ class FakeMedia:
         self.files[filename] = bytes(data)
 
 
+class FakeSched:
+    """Mirrors the real col.sched scheduler API for suspend/unsuspend."""
+
+    def __init__(self, col):
+        self._col = col
+
+    def suspend_cards(self, card_ids):
+        ids = set(card_ids)
+        for note in self._col.notes:
+            for card in note._cards:
+                if card.id in ids:
+                    card.suspended = True
+
+    def unsuspend_cards(self, card_ids):
+        ids = set(card_ids)
+        for note in self._col.notes:
+            for card in note._cards:
+                if card.id in ids:
+                    card.suspended = False
+
+
 class FakeCollection:
     def __init__(self):
         self.models = FakeModels()
@@ -211,6 +233,7 @@ class FakeCollection:
         self.media = FakeMedia()
         self.notes = []
         self._next_id = 1
+        self.sched = FakeSched(self)
 
     def new_note(self, model):
         return FakeNote(model)
@@ -234,6 +257,10 @@ class FakeCollection:
         ids = set(card_ids)
         for note in self.notes:
             note._cards = [c for c in note._cards if c.id not in ids]
+
+    def remove_notes(self, note_ids):
+        ids = set(note_ids)
+        self.notes = [n for n in self.notes if n.id not in ids]
 
     def set_deck(self, card_ids, deck_id):
         for note in self.notes:
@@ -2183,3 +2210,49 @@ class ErrorMessageEscapingTests(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertNotIn("<img", msg)
         self.assertIn("&lt;img", msg)
+
+
+# anki-archive-sync (plan task 1): fake collection suspend/delete support
+class FakeCollectionSuspendDeleteTests(unittest.TestCase):
+    def _make_col_with_note(self):
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"},
+                     {"Name": "t2", "Front": "f2", "Back": "b2"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = ["ga_w1"]
+        col.add_note(note, 1)
+        return col, note
+
+    def test_fake_card_has_suspended_attribute(self):
+        col, note = self._make_col_with_note()
+        card = note.cards()[0]
+        self.assertFalse(card.suspended)
+
+    def test_sched_suspend_cards_sets_suspended(self):
+        col, note = self._make_col_with_note()
+        card_ids = [c.id for c in note.cards()]
+        col.sched.suspend_cards(card_ids)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+
+    def test_sched_unsuspend_cards_clears_suspended(self):
+        col, note = self._make_col_with_note()
+        card_ids = [c.id for c in note.cards()]
+        col.sched.suspend_cards(card_ids)
+        col.sched.unsuspend_cards(card_ids)
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+
+    def test_remove_notes_removes_notes_and_cards(self):
+        col, note = self._make_col_with_note()
+        self.assertEqual(len(col.notes), 1)
+        col.remove_notes([note.id])
+        self.assertEqual(len(col.notes), 0)
