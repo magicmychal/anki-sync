@@ -1598,8 +1598,31 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         if out["need_audio"]:
             pending.append({"result": out["result"], "payload": out["payload"], "need_audio": out["need_audio"], "set_id": s.get("id")})
 
+    # ---- Archive phase (ADR-2: after notes, before audio) ----
+    # Consumes the server's archive signal: suspends cards for archived
+    # entries, unsuspends restored ones, deletes notes for global
+    # clear-all tombstones. A 404 (old server) or any SyncError skips
+    # the archive phase without aborting the sync.
+    archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0}
+    try:
+        archived_payload = pull_archived_all(
+            server_url, token, timeout=timeout, opener=opener, addon_version=addon_version,
+        )
+        if archived_payload is not None:
+            applied = apply_archive_signal(col, archived_payload)
+            unsuspended = unsuspend_restored(col, archived_payload)
+            archive_result["suspended"] = applied["suspended"]
+            archive_result["deleted"] = applied["deleted"]
+            archive_result["skipped"] = applied["skipped"]
+            archive_result["unsuspended"] = unsuspended
+    except (TokenInvalidError, TokenExpiredError):
+        raise  # token errors always propagate
+    except SyncError as e:
+        # Archive phase failure should NOT abort the sync — log and continue.
+        failures.append({"deck": "Archive", "error": str(e)})
+
     if not pending:
-        return {"decks": decks, "failures": failures}
+        return {"decks": decks, "failures": failures, "archive": archive_result}
 
     # ---- Phase 2: audio for the notes that still need it ----
     audio_total = sum(len(p["need_audio"]) for p in pending)
@@ -1638,4 +1661,4 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
             item["result"]["skipped_audio"] += written["skipped"]
             audio_done = base + len(chunk)
             emit(audio_done, audio_total, PHASE_AUDIO)
-    return {"decks": decks, "failures": failures}
+    return {"decks": decks, "failures": failures, "archive": archive_result}

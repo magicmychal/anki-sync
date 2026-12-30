@@ -357,6 +357,13 @@ At the end of `sync_all()`, the return dict gains an `archive` key:
 - GREEN: Implement. Run → passes.
 - `python3 -m pytest tests -v` → all tests pass.
 
+**Divergence (recorded in commit):** The test helper `_standard_routes()` in
+`tests/test_sync.py` was extended with an `archived` parameter (default:
+404, simulating an old server). This was necessary because the existing
+`sync_all` tests use a strict `_router` that raises `AssertionError` on
+unexpected URLs — adding the archive phase call to `sync_all()` would
+break all of them without a route for `/api/anki-sync/archived`.
+
 **Commit:** `Integrate archive phase into sync_all()`
 
 ---

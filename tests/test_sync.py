@@ -1396,12 +1396,20 @@ def _global_entries():
     return [_entry("g1", "der Arzt", "doctor"), _entry("g2", "das Brot", "bread")]
 
 
-def _standard_routes(sets=None, set_handlers=None):
+def _standard_routes(sets=None, set_handlers=None, archived=None):
     routes = [("/api/anki-sync/sets", _ok({"sets": sets if sets is not None else []}))]
     routes.append(("/api/anki-sync/glossary", _ok(_page(GLOBAL_DECK, _global_entries()))))
+    # anki-archive-sync: the archived endpoint. Default is 404 (old server)
+    # so existing tests keep their behavior. Tests can override with a
+    # specific archived payload.
+    if archived is None:
+        routes.append(("/api/anki-sync/archived", _http_error(404)))
+    else:
+        routes.append(("/api/anki-sync/archived", _ok(archived)))
     for sid, handler in (set_handlers or {}).items():
         routes.append(("set=" + sid, handler))
-    # order matters: set=... keys must be checked before the bare glossary key
+    # order matters: set=... keys must be checked before the bare glossary key.
+    # Keep the original sort so routes[1] is still the glossary route.
     routes.sort(key=lambda r: 0 if r[0].startswith("set=") else (1 if r[0] == "/api/anki-sync/sets" else 2))
     return routes
 
@@ -2667,3 +2675,114 @@ class UnsuspendRestoredTests(unittest.TestCase):
         for card in note2.cards():
             self.assertTrue(card.suspended)
         self.assertIn("ga_arch_suspended", note2.tags)
+
+
+# anki-archive-sync (plan task 6): sync_all() archive phase integration
+class SyncAllArchiveTests(unittest.TestCase):
+    def test_archived_404_skips_archive_phase(self):
+        """Old server without the archived endpoint: sync completes,
+        archive key is all zeros, existing behavior preserved."""
+        routes = _standard_routes()  # archived defaults to 404
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(result["failures"], [])
+        self.assertIn("archive", result)
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        # existing behavior: notes were created
+        self.assertEqual(len(col.notes), 2)
+
+    def test_archived_words_suspend_cards(self):
+        """Archived endpoint returns a word: its cards are suspended,
+        counts appear in the result."""
+        # First, sync normally to create the notes
+        routes = _standard_routes()
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(len(col.notes), 2)
+
+        # Now sync with an archived endpoint that archives g1
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        routes2 = _standard_routes(archived=archived_payload)
+        opener2, calls2 = _router(routes2)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(result["archive"]["suspended"], 1)
+        self.assertEqual(result["archive"]["deleted"], 0)
+        self.assertEqual(result["archive"]["unsuspended"], 0)
+        # g1's cards are suspended
+        g1_note = next(n for n in col.notes if "ga_g1" in n.tags)
+        for card in g1_note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", g1_note.tags)
+
+    def test_archived_global_tombstone_deletes_note(self):
+        """Archived endpoint returns a global tombstone: the note is
+        deleted, counts appear in the result."""
+        routes = _standard_routes()
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(len(col.notes), 2)
+
+        archived_payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "g1", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        routes2 = _standard_routes(archived=archived_payload)
+        opener2, calls2 = _router(routes2)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(result["archive"]["deleted"], 1)
+        self.assertEqual(result["archive"]["suspended"], 0)
+        self.assertEqual(len(col.notes), 1)  # g1 deleted, g2 remains
+
+    def test_restored_entry_unsuspended(self):
+        """A note suspended by a previous sync, now restored: unsuspended
+        on the next sync."""
+        # First sync with an archived endpoint that suspends g1
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        routes1 = _standard_routes(archived=archived_payload)
+        opener1, calls1 = _router(routes1)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener1)
+        g1_note = next(n for n in col.notes if "ga_g1" in n.tags)
+        for card in g1_note.cards():
+            self.assertTrue(card.suspended)
+
+        # Second sync: g1 restored (archived endpoint returns empty)
+        routes2 = _standard_routes(archived={"sets": [], "words": [], "tombstones": [], "total": 0})
+        opener2, calls2 = _router(routes2)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(result["archive"]["unsuspended"], 1)
+        for card in g1_note.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", g1_note.tags)
+
+    def test_archive_phase_error_does_not_abort_sync(self):
+        """If the archived endpoint returns a 500, the sync continues
+        (failure logged, not fatal)."""
+        routes = _standard_routes()
+        # Replace the archived route with a 500 error
+        routes = [(k, h) for k, h in routes if k != "/api/anki-sync/archived"]
+        routes.append(("/api/anki-sync/archived", _http_error(500)))
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        # Sync should still complete (notes created)
+        self.assertEqual(len(col.notes), 2)
+        # The archive failure should be logged
+        self.assertTrue(any(f["deck"] == "Archive" for f in result["failures"]))
+        # archive counts are all zero
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
