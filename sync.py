@@ -1511,6 +1511,43 @@ def _merge_deck_into_target(col, old_name, old_id, target_id):
     # The source is empty and has no children: this is merge cleanup, not the
     # destructive fallback for a failed rename/merge.
     col.decks.remove([old_id])
+    if col.decks.by_name(old_name) is not None:
+        raise SyncError("Legacy deck %s remains after merge cleanup" % old_name)
+
+
+def _fallback_failed_decks(col, failed_pairs):
+    """Remove failed legacy decks after revalidating their current identity.
+
+    Returns True when at least one deck was removed. Stale ids and decks that
+    became filtered are skipped rather than guessed at.
+    """
+    removed = False
+    for _name, deck_id in sorted(
+        failed_pairs, key=lambda pair: _deck_depth(pair[0]), reverse=True
+    ):
+        current_name = next(
+            (
+                name
+                for name, current_id in _legacy_deck_name_id_pairs(col)
+                if current_id == deck_id
+            ),
+            None,
+        )
+        if current_name is None:
+            continue
+        deck = col.decks.by_name(current_name)
+        if deck is not None and deck.get("type", 0) != 0:
+            continue
+        try:
+            # This is the owner-approved destructive fallback. Revalidation
+            # above is intentionally immediate and uses only public APIs.
+            col.decks.remove([deck_id])
+            if col.decks.by_name(current_name) is not None:
+                continue
+        except Exception:
+            continue
+        removed = True
+    return removed
 
 
 def migrate_decks(col):
@@ -1536,7 +1573,7 @@ def migrate_decks(col):
         if not normal:
             break
 
-        errors = []
+        failed = []
         renamed = False
         for name, deck_id in sorted(normal, key=lambda pair: _deck_depth(pair[0])):
             new_name = NEW_DECK_PREFIX + name[len(LEGACY_DECK_PREFIX):]
@@ -1547,7 +1584,7 @@ def migrate_decks(col):
             except Exception as exc:
                 # A parent rename can collide with a child target. Try the
                 # deepest collisions below before surfacing this error.
-                errors.append(exc)
+                failed.append((name, deck_id, exc))
                 continue
             renamed = True
             break
@@ -1565,16 +1602,21 @@ def migrate_decks(col):
             try:
                 _merge_deck_into_target(col, name, deck_id, target_id)
             except Exception as exc:
-                errors.append(exc)
+                failed.append((name, deck_id, exc))
                 continue
             merged = True
             break
         if merged:
             continue
-        if errors:
-            raise errors[0]
-        # No safe operation remains. Task 4 adds the owner-approved fallback
-        # for unresolved normal decks; filtered decks were already returned.
+        if failed:
+            failed_pairs = [(name, deck_id) for name, deck_id, _exc in failed]
+            if _fallback_failed_decks(col, failed_pairs):
+                # Re-enumerate: a parent fallback can remove descendant decks.
+                continue
+            # A stale id, a filtered deck, or a failed removal is surfaced;
+            # never guess and delete something else.
+            raise failed[0][2]
+        # No safe operation remains; filtered decks were already returned.
         break
     return unsupported
 

@@ -355,6 +355,33 @@ def main() -> None:
         fail("merged cards did not move to the target deck")
     print("case 9 ok: existing target deck merges cards without losing notes")
 
+    # --- case 10: approved destructive fallback after an injected merge failure ---
+    tmp10 = tempfile.mkdtemp(prefix="anki-addon-check-")
+    col10 = Collection(os.path.join(tmp10, "collection.anki2"))
+    old10 = "Language Skill Up::German::Legacy"
+    new10 = "genau.academy::German::Legacy"
+    unrelated10 = "Other::Deck"
+    add_note_to_deck(col10, sync, old10, "legacy_fallback", "der Fallback")
+    target_note10 = add_note_to_deck(col10, sync, new10, "legacy_target_fallback", "der ZielFallback")
+    unrelated_note10 = add_note_to_deck(col10, sync, unrelated10, "unrelated_fallback", "der Unrelated")
+    original_merge = sync._merge_deck_into_target
+
+    def fail_merge(*args, **kwargs):
+        raise RuntimeError("injected merge failure")
+
+    sync._merge_deck_into_target = fail_merge
+    try:
+        sync.migrate_decks(col10)
+    finally:
+        sync._merge_deck_into_target = original_merge
+    if col10.decks.by_name(old10) is not None or col10.decks.by_name("Language Skill Up::German") is not None:
+        fail("fallback left the old deck or its parent behind")
+    if col10.decks.by_name(new10) is None or col10.decks.by_name(unrelated10) is None:
+        fail("fallback removed the target or unrelated deck")
+    if col10.get_note(target_note10.id) is None or col10.get_note(unrelated_note10.id) is None:
+        fail("fallback removed target or unrelated notes")
+    print("case 10 ok: fallback removes only the failed legacy deck tree")
+
     print("ALL OK")
 
 
