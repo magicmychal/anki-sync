@@ -2565,3 +2565,105 @@ class ApplyArchiveSignalTests(unittest.TestCase):
         for card in note.cards():
             self.assertTrue(card.suspended)
         self.assertIn("ga_arch_suspended", note.tags)
+
+
+# anki-archive-sync (plan task 5): unsuspend_restored()
+class UnsuspendRestoredTests(unittest.TestCase):
+    def _make_col_with_suspended_note(self, entry_id="w1"):
+        """Creates a note with ga_<id> tag, ga_arch_suspended tag, and
+        suspended cards — simulating a note suspended by a previous sync."""
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = ["ga_%s" % entry_id, "ga_arch_suspended"]
+        col.add_note(note, 1)
+        for card in note.cards():
+            card.suspended = True
+        return col, note
+
+    def test_restored_entry_unsuspended_and_tag_removed(self):
+        col, note = self._make_col_with_suspended_note("w1")
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 1)
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", note.tags)
+        self.assertIn("ga_w1", note.tags)  # ga_<id> tag preserved
+
+    def test_still_archived_stays_suspended(self):
+        col, note = self._make_col_with_suspended_note("w1")
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 0)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_global_tombstone_entry_not_unsuspended(self):
+        """An entry in a global tombstone should not be unsuspended —
+        it will be deleted by apply_archive_signal()."""
+        col, note = self._make_col_with_suspended_note("w1")
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w1", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 0)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_note_without_ga_tag_skipped(self):
+        """A note with ga_arch_suspended but no ga_<id> tag cannot be
+        cross-referenced — skip it."""
+        col, note = self._make_col_with_suspended_note("w1")
+        note.tags = ["ga_arch_suspended"]  # remove ga_<id> tag
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 0)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_multiple_notes_mixed_states(self):
+        col, note1 = self._make_col_with_suspended_note("w1")
+        # Add a second suspended note for w2
+        model = col.models.by_name("genau.academy")
+        note2 = col.new_note(model)
+        note2.tags = ["ga_w2", "ga_arch_suspended"]
+        col.add_note(note2, 1)
+        for card in note2.cards():
+            card.suspended = True
+        # w1 restored (not in archived list), w2 still archived
+        payload = {
+            "sets": [],
+            "words": [{"id": "w2", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 1)
+        # w1 unsuspended
+        for card in note1.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", note1.tags)
+        # w2 still suspended
+        for card in note2.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note2.tags)

@@ -995,6 +995,54 @@ def apply_archive_signal(col, archived_payload):
     return result
 
 
+def unsuspend_restored(col, archived_payload):
+    """Unsuspend notes carrying ARCHIVE_SUSPEND_TAG whose entry is no
+    longer archived (restored on the server).
+
+    ADR-4: finds notes by tag:ga_arch_suspended, extracts the entry id
+    from their ga_<id> tag (cross-referenced sibling tag), and unsuspends
+    those NOT in the archived words list and NOT in a global tombstone.
+    Removes the tracking tag when unsuspending.
+
+    Returns the unsuspended count.
+    """
+    payload = archived_payload or {}
+    # Build the set of currently-archived entry ids
+    archived_ids = set()
+    for entry in payload.get("words") or []:
+        if isinstance(entry, dict) and entry.get("id"):
+            archived_ids.add(entry["id"])
+    # Build the set of globally-tombstoned entry ids (these will be
+    # deleted by apply_archive_signal, not unsuspended)
+    tombstoned_ids = set()
+    for tomb in payload.get("tombstones") or []:
+        if isinstance(tomb, dict) and tomb.get("scope") == "global" and tomb.get("entryId"):
+            tombstoned_ids.add(tomb["entryId"])
+
+    count = 0
+    note_ids = col.find_notes("tag:%s" % ARCHIVE_SUSPEND_TAG)
+    for nid in note_ids:
+        note = col.get_note(nid)
+        # Extract entry id from the ga_<id> or lls_<id> tag
+        entry_id = None
+        for tag in note.tags:
+            if tag.startswith("ga_") and tag != ARCHIVE_SUSPEND_TAG:
+                entry_id = tag[3:]
+                break
+            if tag.startswith("lls_"):
+                entry_id = tag[4:]
+                break
+        if entry_id is None:
+            continue  # cannot cross-reference — skip
+        if entry_id in archived_ids or entry_id in tombstoned_ids:
+            continue  # still archived or will be deleted
+        unsuspend_note_cards(col, note)
+        note.tags = [t for t in note.tags if t != ARCHIVE_SUSPEND_TAG]
+        col.update_note(note)
+        count += 1
+    return count
+
+
 def _media_has(col, filename):
     """Whether the collection already holds `filename` (old managers: on disk)."""
     import os
