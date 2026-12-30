@@ -1482,28 +1482,101 @@ def migrate_notetype(col):
             col.models.update(model)
 
 
+def _cards_in_deck(col, deck_id):
+    """Return card ids currently in ``deck_id`` using public Anki APIs."""
+    return [
+        card_id
+        for card_id in col.find_cards("")
+        if col.get_card(card_id).current_deck_id() == deck_id
+    ]
+
+
+def _deck_depth(name):
+    return name.count("::")
+
+
+def _merge_deck_into_target(col, old_name, old_id, target_id):
+    """Move a legacy deck's cards and remove only its empty old deck."""
+    card_ids = _cards_in_deck(col, old_id)
+    if card_ids:
+        col.set_deck(card_ids=card_ids, deck_id=target_id)
+    if _cards_in_deck(col, old_id):
+        raise SyncError("Could not move every card out of legacy deck %s" % old_name)
+    child_prefix = old_name + "::"
+    if any(
+        name.startswith(child_prefix)
+        for name, _deck_id in col.decks.all_names_and_ids()
+    ):
+        raise SyncError("Legacy deck %s still has child decks" % old_name)
+    # The source is empty and has no children: this is merge cleanup, not the
+    # destructive fallback for a failed rename/merge.
+    col.decks.remove([old_id])
+
+
 def migrate_decks(col):
-    """Rename decks from 'Language Skill Up::' prefix to 'genau.academy::'.
-    Idempotent. Uses Anki's deck rename API which preserves hierarchical
-    structure."""
-    old_prefix = "Language Skill Up::"
-    new_prefix = "genau.academy::"
-    # Handle both real Anki (names() method) and fake collection (names dict)
-    if hasattr(col.decks, "names") and callable(col.decks.names):
-        deck_names = col.decks.names()
-    elif hasattr(col.decks, "names"):
-        deck_names = list(col.decks.names.keys()) if isinstance(col.decks.names, dict) else list(col.decks.names)
-    else:
-        deck_names = []
-    for deck_name in deck_names:
-        if deck_name.startswith(old_prefix):
-            new_name = new_prefix + deck_name[len(old_prefix):]
-            if hasattr(col.decks, "rename"):
-                col.decks.rename(deck_name, new_name)
-            elif isinstance(col.decks.names, dict):
-                # Fake collection: update the dict directly
-                if deck_name in col.decks.names:
-                    col.decks.names[new_name] = col.decks.names.pop(deck_name)
+    """Migrate legacy deck names without deleting target or unrelated decks.
+
+    Renames are attempted shallowest-first so Anki can update descendants.
+    Target collisions are merged deepest-first, with a fresh enumeration after
+    every mutation. Filtered decks are returned as unsupported and left alone.
+    """
+    unsupported = []
+    while True:
+        pairs = _legacy_deck_name_id_pairs(col)
+        if not pairs:
+            break
+        normal = []
+        for name, deck_id in pairs:
+            deck = col.decks.by_name(name)
+            if deck is not None and deck.get("type", 0) != 0:
+                if name not in unsupported:
+                    unsupported.append(name)
+            else:
+                normal.append((name, deck_id))
+        if not normal:
+            break
+
+        errors = []
+        renamed = False
+        for name, deck_id in sorted(normal, key=lambda pair: _deck_depth(pair[0])):
+            new_name = NEW_DECK_PREFIX + name[len(LEGACY_DECK_PREFIX):]
+            if col.decks.id_for_name(new_name) is not None:
+                continue
+            try:
+                col.decks.rename(deck_id, new_name)
+            except Exception as exc:
+                # A parent rename can collide with a child target. Try the
+                # deepest collisions below before surfacing this error.
+                errors.append(exc)
+                continue
+            renamed = True
+            break
+        if renamed:
+            continue
+
+        merged = False
+        for name, deck_id in sorted(
+            normal, key=lambda pair: _deck_depth(pair[0]), reverse=True
+        ):
+            new_name = NEW_DECK_PREFIX + name[len(LEGACY_DECK_PREFIX):]
+            target_id = col.decks.id_for_name(new_name)
+            if target_id is None:
+                continue
+            try:
+                _merge_deck_into_target(col, name, deck_id, target_id)
+            except Exception as exc:
+                errors.append(exc)
+                continue
+            merged = True
+            break
+        if merged:
+            continue
+        if errors:
+            raise errors[0]
+        # No safe operation remains. Task 4 adds the owner-approved fallback
+        # for unresolved normal decks; filtered decks were already returned.
+        break
+    return unsupported
 
 
 def migrate_notes_and_media(col):
@@ -1555,10 +1628,11 @@ def migrate_notes_and_media(col):
 
 
 def migrate_collection(col):
-    """Run all migrations. Idempotent — safe to call on every sync."""
+    """Run all migrations and return unsupported filtered-deck names."""
     migrate_notetype(col)
-    migrate_decks(col)
+    unsupported = migrate_decks(col)
     migrate_notes_and_media(col)
+    return unsupported
 
 
 def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=False, deck_totals=None):
@@ -1604,7 +1678,9 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     # for legacy collections and remains in place until migration returns.
     if has_legacy_data(col):
         emit(0, max(notes_total, 1), PHASE_MIGRATION)
-    migrate_collection(col)
+    unsupported_decks = migrate_collection(col)
+    for name in unsupported_decks or []:
+        failures.append({"deck": name, "error": "Filtered deck migration is not supported"})
 
     def notes_phase(label, set_id, pull):
         nonlocal notes_done, notes_total

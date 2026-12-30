@@ -85,6 +85,26 @@ def card_deck_names(col, note):
     return [col.decks.name(c.did) for c in note.cards()]
 
 
+def add_note_to_deck(col, sync, deck_name, entry_id, word):
+    """Create a real note/cards in a specific deck for migration checks."""
+    if col.models.by_name(sync.MODEL_NAME) is None:
+        pin_model_to_default(col, sync)
+    deck_id = col.decks.id(deck_name)
+    note = col.new_note(col.models.by_name(sync.MODEL_NAME))
+    note.guid = sync.note_guid(word)
+    note.tags = ["ga_%s" % entry_id]
+    note["Word"] = word
+    note["Translation"] = "translation"
+    note["SentenceTarget"] = ""
+    note["SentenceTrans"] = ""
+    note["Audio"] = ""
+    col.add_note(note, deck_id)
+    # The helper model is pinned to Default; explicitly place every card in
+    # the deck under test rather than relying on add_note's template did.
+    col.set_deck(card_ids=[c.id for c in note.cards()], deck_id=deck_id)
+    return note
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--addon-dir", default=os.path.join(HERE, "..", ".."))
@@ -292,6 +312,48 @@ def main() -> None:
     if not os.path.exists(os.path.join(col7.media.dir(), "ga_n1.mp3")):
         fail("the resume did not write the missing media")
     print("case 7 ok: an interrupted audio phase leaves the notes and the next run resumes")
+
+    # --- case 8: legacy deck rename preserves its cards and note ---
+    tmp8 = tempfile.mkdtemp(prefix="anki-addon-check-")
+    col8 = Collection(os.path.join(tmp8, "collection.anki2"))
+    old8 = "Language Skill Up::German::Legacy"
+    new8 = "genau.academy::German::Legacy"
+    note8 = add_note_to_deck(col8, sync, old8, "legacy_rename", "der Legacy")
+    sync.migrate_decks(col8)
+    if col8.decks.by_name(old8) is not None or col8.decks.by_name(new8) is None:
+        fail("legacy deck was not renamed to %r" % new8)
+    if col8.get_note(note8.id) is None:
+        fail("rename lost the legacy note")
+    names8 = card_deck_names(col8, col8.get_note(note8.id))
+    if any(name != new8 for name in names8):
+        fail("rename changed card placement: %r" % names8)
+    print("case 8 ok: legacy deck rename preserves note and cards")
+
+    # --- case 9: an existing target deck merges without losing either note ---
+    tmp9 = tempfile.mkdtemp(prefix="anki-addon-check-")
+    col9 = Collection(os.path.join(tmp9, "collection.anki2"))
+    old9 = "Language Skill Up::German::Legacy"
+    new9 = "genau.academy::German::Legacy"
+    old_note9 = add_note_to_deck(col9, sync, old9, "legacy_old", "der Alte")
+    target_note9 = add_note_to_deck(col9, sync, new9, "legacy_target", "der Ziel")
+    card_ids_before = {c.id for note in (old_note9, target_note9) for c in note.cards()}
+    sync.migrate_decks(col9)
+    if col9.decks.by_name(old9) is not None or col9.decks.by_name(new9) is None:
+        fail("target collision did not merge the legacy deck")
+    if col9.decks.by_name("Language Skill Up::German") is not None:
+        fail("empty legacy parent deck remains after merge")
+    if col9.get_note(old_note9.id) is None or col9.get_note(target_note9.id) is None:
+        fail("merge lost a note")
+    # Collection has no public notes iterable; use the two known notes and
+    # verify their card ids and destinations instead.
+    old_note9 = col9.get_note(old_note9.id)
+    target_note9 = col9.get_note(target_note9.id)
+    card_ids_after = {c.id for note in (old_note9, target_note9) for c in note.cards()}
+    if card_ids_after != card_ids_before:
+        fail("merge duplicated or lost cards")
+    if any(name != new9 for name in card_deck_names(col9, old_note9)):
+        fail("merged cards did not move to the target deck")
+    print("case 9 ok: existing target deck merges cards without losing notes")
 
     print("ALL OK")
 
