@@ -340,3 +340,36 @@ bump or release.
    documented runtime is available.
 5. Manual throwaway-collection Anki smoke test — record actual evidence in
    `validation.md`; leave it pending if not performed.
+
+## Done vs plan
+
+- **Task 1 — as planned:** read-only legacy detection and fake public API
+  surface (`89586e2`). A later verification fix made the fake notetype registry
+  idempotent (`c271a7c`).
+- **Task 2 — as planned:** conditional migration progress (`3335697`).
+- **Task 3 — implemented with review hardening:** ID-based rename/merge,
+  nested/collision tests, and real-Anki cases 8–9 (`d0d5166`). Filtered or
+  blocked subtrees now return structured issues and remain untouched; parent
+  blocks are reported accurately (`622859a`).
+- **Task 4 — implemented with safety clarification:** fallback is limited to
+  an attempted target-collision merge failing with `SyncError` or
+  `RuntimeError`; rename-only and API/programming errors surface without
+  deletion (`e1f8366`, `622859a`). The original rename-only deletion test was
+  replaced by `test_rename_failure_without_target_does_not_remove_deck`, with
+  additional merge/API-error and filtered-descendant regressions. Real-Anki
+  case 10 was added but not run.
+- **Task 5 — as planned with review hardening:** Anki 2.1.50 media directory /
+  stdlib reads / `write_data()`, plus a disk-existence check, `note.keys()`,
+  targeted Audio-tag rewriting, and `save_model()` persistence (`439b154`,
+  `622859a`). Real-Anki case 11 was added but not run.
+- **Task 6 — as planned:** unique `archived_notes` aggregation and summary
+  output (`affee7e`).
+- **Task 7 — verification recorded:** unit suite **209 passed**; `bash build.sh`
+  passed and produced a valid six-file `.ankiaddon`. The real-Anki automated
+  check is **PENDING** because the official wheel/runtime is unavailable, and
+  the manual throwaway-collection smoke test is **PENDING**. See
+  `validation.md`; no `human_version` bump or release was made.
+
+No approved product requirement was changed by the review corrections; they
+narrow destructive behavior to the approved safety constraints and make the
+filtered/blocked state visible instead of silently skipping it.
