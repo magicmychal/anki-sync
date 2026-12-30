@@ -890,6 +890,37 @@ def move_cards_to_deck(col, note, deck_id):
         col.set_deck([c.id for c in note.cards()], deck_id)
 
 
+# anki-archive-sync: collection operation helpers for the archive phase.
+# See ADR-1 (public Anki APIs) and ADR-4 (tracking tag) in
+# docs/sdlc/2026-12-30-anki-archive-sync/research.md.
+
+ARCHIVE_SUSPEND_TAG = "ga_arch_suspended"
+
+
+def suspend_note_cards(col, note):
+    """Suspend all cards of a note via the public scheduler API."""
+    card_ids = [c.id for c in note.cards()]
+    if card_ids:
+        col.sched.suspend_cards(card_ids)
+
+
+def unsuspend_note_cards(col, note):
+    """Unsuspend all cards of a note via the public scheduler API."""
+    card_ids = [c.id for c in note.cards()]
+    if card_ids:
+        col.sched.unsuspend_cards(card_ids)
+
+
+def delete_notes_by_tag(col, tag):
+    """Find notes by tag and delete them via col.remove_notes().
+    Returns the count deleted. Used ONLY for global tombstones
+    (scope == "global", ADR-6)."""
+    note_ids = col.find_notes("tag:%s" % tag)
+    if note_ids:
+        col.remove_notes(note_ids)
+    return len(note_ids)
+
+
 def _media_has(col, filename):
     """Whether the collection already holds `filename` (old managers: on disk)."""
     import os

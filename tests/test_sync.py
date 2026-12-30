@@ -2390,3 +2390,58 @@ class PullArchivedTests(unittest.TestCase):
                                         opener=opener, page_size=1)
         self.assertEqual(len(result["words"]), 1)
         self.assertEqual(len(calls), 2)
+
+
+# anki-archive-sync (plan task 3): collection operation helpers
+class CollectionHelperTests(unittest.TestCase):
+    def _make_col_with_note(self, tags=None):
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"},
+                     {"Name": "t2", "Front": "f2", "Back": "b2"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = tags or ["ga_w1"]
+        col.add_note(note, 1)
+        return col, note
+
+    def test_archive_suspend_tag_constant(self):
+        self.assertEqual(sync.ARCHIVE_SUSPEND_TAG, "ga_arch_suspended")
+
+    def test_suspend_note_cards_suspends_all_cards(self):
+        col, note = self._make_col_with_note()
+        sync.suspend_note_cards(col, note)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+
+    def test_unsuspend_note_cards_unsuspends_all_cards(self):
+        col, note = self._make_col_with_note()
+        sync.suspend_note_cards(col, note)
+        sync.unsuspend_note_cards(col, note)
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+
+    def test_delete_notes_by_tag_removes_matching_notes(self):
+        col, note = self._make_col_with_note(tags=["ga_w1"])
+        # Create a second note with a different id in the same collection
+        model = col.models.by_name("genau.academy")
+        note2 = col.new_note(model)
+        note2.tags = ["ga_w2"]
+        col.add_note(note2, 1)
+        self.assertEqual(len(col.notes), 2)
+        count = sync.delete_notes_by_tag(col, "ga_w1")
+        self.assertEqual(count, 1)
+        self.assertEqual(len(col.notes), 1)
+        self.assertEqual(col.notes[0].tags, ["ga_w2"])
+
+    def test_delete_notes_by_tag_no_match_returns_zero(self):
+        col, note = self._make_col_with_note(tags=["ga_w1"])
+        count = sync.delete_notes_by_tag(col, "ga_nonexistent")
+        self.assertEqual(count, 0)
+        self.assertEqual(len(col.notes), 1)
