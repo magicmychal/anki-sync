@@ -33,6 +33,7 @@ import base64
 import hashlib
 import html
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -1418,6 +1419,51 @@ def _retry_once(fn):
         raise
     except SyncError as e:
         return None, e
+
+
+LEGACY_MODEL_NAME = "LL Language Stories"
+LEGACY_DECK_PREFIX = "Language Skill Up::"
+NEW_DECK_PREFIX = "genau.academy::"
+
+
+def _legacy_media_filenames(col):
+    """Return sorted legacy audio filenames directly in Anki's media dir.
+
+    This is deliberately read-only and uses the public ``media.dir()`` API,
+    which is available on Anki 2.1.50 (unlike ``media.files()``).
+    """
+    media_dir = col.media.dir()
+    return sorted(
+        filename
+        for filename in os.listdir(media_dir)
+        if filename.startswith("lls_")
+        and filename.endswith(".mp3")
+        and os.path.isfile(os.path.join(media_dir, filename))
+    )
+
+
+def _legacy_deck_name_id_pairs(col):
+    """Return ``(name, id)`` pairs for legacy decks using public APIs."""
+    return [
+        (name, deck_id)
+        for name, deck_id in col.decks.all_names_and_ids()
+        if name.startswith(LEGACY_DECK_PREFIX)
+    ]
+
+
+def has_legacy_data(col):
+    """Detect old-format data without changing the collection.
+
+    Detection is intentionally separate from migration so a clean sync does
+    not run destructive fallback logic or emit a migration progress label.
+    """
+    if col.models.by_name(LEGACY_MODEL_NAME) is not None:
+        return True
+    if _legacy_deck_name_id_pairs(col):
+        return True
+    if col.find_notes("tag:lls_*"):
+        return True
+    return bool(_legacy_media_filenames(col))
 
 
 def migrate_notetype(col):

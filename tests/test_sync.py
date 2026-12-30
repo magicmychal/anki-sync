@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.error
 import zipfile
@@ -181,28 +182,63 @@ class FakeDecks:
             self.names[name] = len(self.names) + 1
         return self.names[name]
 
+    def all_names_and_ids(self):
+        return list(self.names.items())
+
 
 class FakeMedia:
-    """Mirrors the modern backend: write_data (add_media_file) renames on a
-    name conflict instead of overwriting; trash_files removes the entry."""
+    """Mirrors the modern backend with a real temporary media directory.
+
+    The compatibility ``files`` dict remains available to existing tests;
+    ``dir()`` synchronizes it with disk so the public Anki 2.1.50 media API
+    can be exercised without relying on the fake-only ``files()`` method.
+    """
 
     def __init__(self):
         self.files = {}
         self.trashed = []
+        self._tempdir = tempfile.TemporaryDirectory()
+
+    def _path(self, filename):
+        return os.path.join(self._tempdir.name, filename)
+
+    def dir(self):
+        # Files assigned through the compatibility dict become real files;
+        # files created directly in the directory become visible in ``files``.
+        for filename, data in self.files.items():
+            path = self._path(filename)
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(bytes(data))
+        for filename in os.listdir(self._tempdir.name):
+            path = self._path(filename)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    self.files[filename] = f.read()
+        return self._tempdir.name
 
     def have(self, filename):
-        return filename in self.files
+        return filename in self.files or os.path.exists(self._path(filename))
 
     def trash_files(self, fnames):
         for f in fnames:
             self.trashed.append(f)
             self.files.pop(f, None)
+            path = self._path(f)
+            if os.path.exists(path):
+                os.remove(path)
 
     def write_data(self, filename, data):
-        if filename in self.files:  # backend renames instead of overwriting
+        if filename in self.files or os.path.exists(self._path(filename)):
+            # Backend renames instead of overwriting on a name conflict.
             root, dot, ext = filename.rpartition(".")
             filename = "%s_2%s%s" % (root, dot, ext)
         self.files[filename] = bytes(data)
+        path = self._path(filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(bytes(data))
 
 
 class FakeSched:
@@ -277,11 +313,84 @@ class FakeCollection:
     def find_notes(self, query):
         if query.startswith("tag:"):
             tag = query[4:]
+            if tag.endswith("*"):
+                prefix = tag[:-1]
+                return [n.id for n in self.notes if any(t.startswith(prefix) for t in n.tags)]
             return [n.id for n in self.notes if tag in n.tags]
         if query.startswith("guid:"):
             guid = query[5:]
             return [n.id for n in self.notes if n.guid == guid]
         raise AssertionError("unexpected query %r" % query)
+
+
+class LegacyDetectionTests(unittest.TestCase):
+    def _add_note(self, col, tags):
+        model = col.models.new("genau.academy")
+        note = col.new_note(model)
+        note.tags = list(tags)
+        col.add_note(note, 1)
+        return note
+
+    def test_clean_collection_has_no_legacy_data(self):
+        col = FakeCollection()
+        self.assertFalse(sync.has_legacy_data(col))
+        self.assertEqual(sync._legacy_media_filenames(col), [])
+        self.assertEqual(sync._legacy_deck_name_id_pairs(col), [])
+
+    def test_legacy_notetype_is_detected(self):
+        col = FakeCollection()
+        model = col.models.new("LL Language Stories")
+        col.models.add_dict(model)
+        self.assertTrue(sync.has_legacy_data(col))
+
+    def test_legacy_deck_is_detected(self):
+        col = FakeCollection()
+        deck_id = col.decks.id("Language Skill Up::German")
+        self.assertTrue(sync.has_legacy_data(col))
+        self.assertEqual(
+            sync._legacy_deck_name_id_pairs(col),
+            [("Language Skill Up::German", deck_id)],
+        )
+
+    def test_legacy_tag_is_detected(self):
+        col = FakeCollection()
+        self._add_note(col, ["lls_w1"])
+        self.assertTrue(sync.has_legacy_data(col))
+
+    def test_legacy_media_is_detected(self):
+        col = FakeCollection()
+        col.media.files["lls_b.mp3"] = b"b"
+        col.media.files["lls_a.mp3"] = b"a"
+        col.media.files["other.mp3"] = b"other"
+        with open(os.path.join(col.media.dir(), "lls_disk.mp3"), "wb") as f:
+            f.write(b"disk")
+        self.assertTrue(sync.has_legacy_data(col))
+        self.assertEqual(
+            sync._legacy_media_filenames(col),
+            ["lls_a.mp3", "lls_b.mp3", "lls_disk.mp3"],
+        )
+
+    def test_detection_does_not_mutate_collection(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        model = col.models.new("LL Language Stories")
+        col.models.add_dict(model)
+        self._add_note(col, ["lls_w1"])
+        col.media.files["lls_w1.mp3"] = b"old"
+        before_decks = dict(col.decks.names)
+        before_files = dict(col.media.files)
+        before_models = set(col.models.models)
+        before_tags = [list(note.tags) for note in col.notes]
+
+        self.assertTrue(sync.has_legacy_data(col))
+        sync._legacy_media_filenames(col)
+        sync._legacy_deck_name_id_pairs(col)
+
+        self.assertEqual(col.decks.names, before_decks)
+        self.assertEqual(col.media.files, before_files)
+        self.assertEqual(set(col.models.models), before_models)
+        self.assertEqual([list(note.tags) for note in col.notes], before_tags)
+        self.assertEqual(col.media.trashed, [])
 
 
 class SyncCoreTests(unittest.TestCase):
