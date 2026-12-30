@@ -1356,6 +1356,7 @@ class ProgressTracker:
 # only, like every add-on string). They carry no server-provided text.
 PHASE_NOTES = "Writing notes…"
 PHASE_AUDIO = "Generating audio…"
+PHASE_MIGRATION = "Migration in progress…"
 
 
 def _phase(on_progress, label):
@@ -1589,9 +1590,6 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     sync.PHASE_AUDIO, cumulative across decks within a phase, plus a
     "Downloading <deck>…" line before each pull. Nothing is ever deleted.
     """
-    # Run migrations first (idempotent — safe on every sync)
-    migrate_collection(col)
-    
     decks = []
     failures = []
     pending = []
@@ -1601,6 +1599,12 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     def emit(done, total, label):
         if on_progress:
             on_progress(done, max(total, 1), label)
+
+    # Detect legacy data read-only before migration. The label is emitted only
+    # for legacy collections and remains in place until migration returns.
+    if has_legacy_data(col):
+        emit(0, max(notes_total, 1), PHASE_MIGRATION)
+    migrate_collection(col)
 
     def notes_phase(label, set_id, pull):
         nonlocal notes_done, notes_total

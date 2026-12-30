@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -1521,6 +1522,47 @@ def _standard_routes(sets=None, set_handlers=None, archived=None):
     # Keep the original sort so routes[1] is still the glossary route.
     routes.sort(key=lambda r: 0 if r[0].startswith("set=") else (1 if r[0] == "/api/anki-sync/sets" else 2))
     return routes
+
+
+class MigrationProgressTests(unittest.TestCase):
+    def _run_with_events(self, col):
+        events = []
+        original_migrate = sync.migrate_collection
+
+        def wrapped_migrate(collection):
+            events.append(("migration", None))
+            return original_migrate(collection)
+
+        opener, _calls = _router(_standard_routes())
+        with mock.patch.object(sync, "migrate_collection", new=wrapped_migrate):
+            result = sync.sync_all(
+                col,
+                "https://app.example.com",
+                "t",
+                opener=opener,
+                on_progress=lambda done, total, label: events.append(("progress", label)),
+            )
+        return events, result
+
+    def test_legacy_sync_emits_migration_label_before_migration(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events, _result = self._run_with_events(col)
+        migration_index = events.index(("migration", None))
+        self.assertEqual(events[0], ("progress", sync.PHASE_MIGRATION))
+        self.assertEqual(events[migration_index - 1], ("progress", sync.PHASE_MIGRATION))
+
+    def test_clean_sync_does_not_emit_migration_label(self):
+        events, _result = self._run_with_events(FakeCollection())
+        labels = [label for kind, label in events if kind == "progress"]
+        self.assertNotIn(sync.PHASE_MIGRATION, labels)
+
+    def test_migration_label_precedes_notes_label(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events, _result = self._run_with_events(col)
+        labels = [label for kind, label in events if kind == "progress"]
+        self.assertLess(labels.index(sync.PHASE_MIGRATION), labels.index(sync.PHASE_NOTES))
 
 
 class SyncAllTests(unittest.TestCase):
