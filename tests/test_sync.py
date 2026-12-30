@@ -2256,3 +2256,137 @@ class FakeCollectionSuspendDeleteTests(unittest.TestCase):
         self.assertEqual(len(col.notes), 1)
         col.remove_notes([note.id])
         self.assertEqual(len(col.notes), 0)
+
+
+# anki-archive-sync (plan task 2): pull_archived() and pull_archived_all()
+class PullArchivedTests(unittest.TestCase):
+    class _Res(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _make_opener(self, responses):
+        """responses: list of (status, payload) tuples. Each call to the
+        opener returns the next response in order."""
+        calls = []
+
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            idx = len(calls) - 1
+            if idx >= len(responses):
+                raise AssertionError("unexpected extra call: %s" % req.full_url)
+            status, payload = responses[idx]
+            if status is not None:
+                raise urllib.error.HTTPError(
+                    req.full_url, status, "err", {},
+                    io.BytesIO(json.dumps(payload or {}).encode()))
+            return self._Res(json.dumps(payload or {}).encode())
+
+        return opener, calls
+
+    def test_pull_archived_single_page(self):
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        opener, calls = self._make_opener([(None, payload)])
+        result = sync.pull_archived("https://app.example.com/", "tok",
+                                    opener=opener, addon_version="1.5.0")
+        self.assertEqual(result, payload)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/api/anki-sync/archived", calls[0])
+
+    def test_pull_archived_404_returns_none(self):
+        opener, calls = self._make_opener([(404, {})])
+        result = sync.pull_archived("https://app.example.com/", "tok",
+                                    opener=opener)
+        self.assertIsNone(result)
+
+    def test_pull_archived_401_raises(self):
+        opener, calls = self._make_opener([
+            (401, {"error": {"code": "ANKI_SYNC_TOKEN_INVALID"}}),
+        ])
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull_archived("https://app.example.com/", "tok",
+                               opener=opener)
+
+    def test_pull_archived_set_id_param(self):
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        opener, calls = self._make_opener([(None, payload)])
+        sync.pull_archived("https://app.example.com/", "tok",
+                           opener=opener, set_id="s1")
+        self.assertIn("set=s1", calls[0])
+
+    def test_pull_archived_offset_limit_params(self):
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        opener, calls = self._make_opener([(None, payload)])
+        sync.pull_archived("https://app.example.com/", "tok",
+                           opener=opener, offset=50, limit=200)
+        self.assertIn("offset=50", calls[0])
+        self.assertIn("limit=200", calls[0])
+
+    def test_pull_archived_all_single_page(self):
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "w9", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        opener, calls = self._make_opener([(None, payload)])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener)
+        self.assertEqual(result["sets"], payload["sets"])
+        self.assertEqual(result["words"], payload["words"])
+        self.assertEqual(result["tombstones"], payload["tombstones"])
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_pull_archived_all_multi_page_words_only(self):
+        """Server paginates words only. sets/tombstones on later pages are
+        ignored. words accumulate across pages."""
+        page1 = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234},
+                      {"id": "w2", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "t1", "scope": "global", "deletedAt": 1234}],
+            "total": 3,
+        }
+        page2 = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],  # repeated, ignored
+            "words": [{"id": "w3", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "t1", "scope": "global", "deletedAt": 1234}],  # repeated, ignored
+            "total": 3,
+        }
+        opener, calls = self._make_opener([(None, page1), (None, page2)])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener, page_size=2)
+        self.assertEqual(len(result["words"]), 3)
+        self.assertEqual([w["id"] for w in result["words"]], ["w1", "w2", "w3"])
+        # sets and tombstones from first page only
+        self.assertEqual(len(result["sets"]), 1)
+        self.assertEqual(len(result["tombstones"]), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("offset=0", calls[0])
+        self.assertIn("offset=2", calls[1])
+
+    def test_pull_archived_all_404_returns_none(self):
+        opener, calls = self._make_opener([(404, {})])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener)
+        self.assertIsNone(result)
+
+    def test_pull_archived_all_stops_on_empty_page(self):
+        page1 = {
+            "sets": [], "words": [{"id": "w1", "setId": None, "archivedAt": 1}],
+            "tombstones": [], "total": 5,
+        }
+        page2 = {"sets": [], "words": [], "tombstones": [], "total": 5}
+        opener, calls = self._make_opener([(None, page1), (None, page2)])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener, page_size=1)
+        self.assertEqual(len(result["words"]), 1)
+        self.assertEqual(len(calls), 2)

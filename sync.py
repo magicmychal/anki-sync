@@ -453,6 +453,87 @@ def pull_sets(server_url, token, timeout=120, opener=None, addon_version=None):
     return payload.get("sets") or []
 
 
+# anki-archive-sync: the archived endpoint. The server paginates the
+# `words` list only; `sets` and `tombstones` are returned on the first
+# page. See ADR-5 in docs/sdlc/2026-12-30-anki-archive-sync/research.md.
+
+
+def pull_archived(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, offset=None, limit=None):
+    """GET {serverUrl}/api/anki-sync/archived with the bearer token.
+
+    Returns the parsed payload {sets, words, tombstones, total}.
+    Returns None on HTTP 404 (server without the endpoint — the caller
+    skips the archive phase). 401 maps to TokenInvalidError /
+    TokenExpiredError like pull_sets(). Supports ?set=, ?offset=,
+    ?limit= query params. No ?since= cursor (ADR-5: eager paging only).
+    """
+    url = server_url.rstrip("/") + "/api/anki-sync/archived"
+    qs = []
+    if set_id is not None:
+        qs.append("set=" + urllib.parse.quote(set_id, safe=""))
+    if offset is not None:
+        qs.append("offset=%d" % offset)
+    if limit is not None:
+        qs.append("limit=%d" % limit)
+    if qs:
+        url += "?" + "&".join(qs)
+    headers = {"Authorization": "Bearer " + token}
+    if addon_version:
+        headers["X-GA-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _raise_for_401(e)
+        if e.code == 404:
+            return None
+        raise _http_sync_error(e) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+
+
+def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200):
+    """Fetch ALL pages of the archived endpoint. Returns the merged
+    payload {sets, words, tombstones, total} or None on 404.
+
+    ADR-5 paging semantics: the server paginates the `words` list only.
+    `sets` and `tombstones` are taken from the FIRST page only —
+    subsequent pages' arrays are ignored. Only `words` accumulates
+    across pages. Stop when: len(accumulated_words) >= total, or a page
+    returns no words, or total is None (no paging support).
+    """
+    first = pull_archived(
+        server_url, token, timeout=timeout, opener=opener,
+        addon_version=addon_version, set_id=set_id, offset=0, limit=page_size,
+    )
+    if first is None:
+        return None
+    sets = first.get("sets") or []
+    tombstones = first.get("tombstones") or []
+    words = list(first.get("words") or [])
+    total = first.get("total")
+    if total is None or len(words) >= total or not (first.get("words") or []):
+        return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
+    while True:
+        page = pull_archived(
+            server_url, token, timeout=timeout, opener=opener,
+            addon_version=addon_version, set_id=set_id,
+            offset=len(words), limit=page_size,
+        )
+        if page is None:
+            break  # 404 mid-pagination: return what we have
+        page_words = page.get("words") or []
+        if not page_words:
+            break
+        words.extend(page_words)
+        if total is not None and len(words) >= total:
+            break
+    return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
+
+
 def pull_count(server_url, token, timeout=30, opener=None, addon_version=None, set_id=None):
     """GET {serverUrl}/api/anki-sync/glossary?count_only=1 — just the word count.
 
