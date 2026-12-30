@@ -336,6 +336,18 @@ def result_message(result, speed=None):
     # missing audio — the reassuring half of "audio may still be generating".
     if sum(int(d.get("skipped_audio") or 0) for d in decks):
         footer += "<br><br>Some audio is still missing — re-run the sync any time; it only fetches what is missing."
+    # anki-archive-sync (ADR-3): show archive counts only when non-zero.
+    archive = result.get("archive") or {}
+    archive_parts = []
+    if archive.get("suspended"):
+        archive_parts.append("%d suspended" % archive["suspended"])
+    if archive.get("unsuspended"):
+        archive_parts.append("%d unsuspended" % archive["unsuspended"])
+    if archive.get("deleted"):
+        archive_parts.append("%d deleted" % archive["deleted"])
+    archive_note = ""
+    if archive_parts:
+        archive_note = "<b>Archive:</b> " + ", ".join(archive_parts)
     if len(decks) == 1 and not failures:
         # Single deck: header carries the deck name, body is just the counts.
         d = decks[0]
@@ -352,7 +364,7 @@ def result_message(result, speed=None):
         header = "Sync complete."
         body = "<ul>%s</ul>" % "".join(items)
 
-    return "%s<br><br>%s<br><br>%s<br><br>%s%s" % (header, body, footer, speed_note, RESTART_NOTE)
+    return "%s<br><br>%s<br><br>%s<br><br>%s%s%s" % (header, body, footer, archive_note, speed_note, RESTART_NOTE)
 
 
 # --- the pull ---
@@ -451,6 +463,87 @@ def pull_sets(server_url, token, timeout=120, opener=None, addon_version=None):
     except urllib.error.URLError as e:
         raise SyncError("Could not reach the server: %s" % e.reason) from e
     return payload.get("sets") or []
+
+
+# anki-archive-sync: the archived endpoint. The server paginates the
+# `words` list only; `sets` and `tombstones` are returned on the first
+# page. See ADR-5 in docs/sdlc/2026-12-30-anki-archive-sync/research.md.
+
+
+def pull_archived(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, offset=None, limit=None):
+    """GET {serverUrl}/api/anki-sync/archived with the bearer token.
+
+    Returns the parsed payload {sets, words, tombstones, total}.
+    Returns None on HTTP 404 (server without the endpoint — the caller
+    skips the archive phase). 401 maps to TokenInvalidError /
+    TokenExpiredError like pull_sets(). Supports ?set=, ?offset=,
+    ?limit= query params. No ?since= cursor (ADR-5: eager paging only).
+    """
+    url = server_url.rstrip("/") + "/api/anki-sync/archived"
+    qs = []
+    if set_id is not None:
+        qs.append("set=" + urllib.parse.quote(set_id, safe=""))
+    if offset is not None:
+        qs.append("offset=%d" % offset)
+    if limit is not None:
+        qs.append("limit=%d" % limit)
+    if qs:
+        url += "?" + "&".join(qs)
+    headers = {"Authorization": "Bearer " + token}
+    if addon_version:
+        headers["X-GA-Addon-Version"] = addon_version
+    req = urllib.request.Request(url, headers=headers)
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as res:
+            return json.loads(res.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            _raise_for_401(e)
+        if e.code == 404:
+            return None
+        raise _http_sync_error(e) from e
+    except urllib.error.URLError as e:
+        raise SyncError("Could not reach the server: %s" % e.reason) from e
+
+
+def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200):
+    """Fetch ALL pages of the archived endpoint. Returns the merged
+    payload {sets, words, tombstones, total} or None on 404.
+
+    ADR-5 paging semantics: the server paginates the `words` list only.
+    `sets` and `tombstones` are taken from the FIRST page only —
+    subsequent pages' arrays are ignored. Only `words` accumulates
+    across pages. Stop when: len(accumulated_words) >= total, or a page
+    returns no words, or total is None (no paging support).
+    """
+    first = pull_archived(
+        server_url, token, timeout=timeout, opener=opener,
+        addon_version=addon_version, set_id=set_id, offset=0, limit=page_size,
+    )
+    if first is None:
+        return None
+    sets = first.get("sets") or []
+    tombstones = first.get("tombstones") or []
+    words = list(first.get("words") or [])
+    total = first.get("total")
+    if total is None or len(words) >= total or not (first.get("words") or []):
+        return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
+    while True:
+        page = pull_archived(
+            server_url, token, timeout=timeout, opener=opener,
+            addon_version=addon_version, set_id=set_id,
+            offset=len(words), limit=page_size,
+        )
+        if page is None:
+            break  # 404 mid-pagination: return what we have
+        page_words = page.get("words") or []
+        if not page_words:
+            break
+        words.extend(page_words)
+        if total is not None and len(words) >= total:
+            break
+    return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
 
 
 def pull_count(server_url, token, timeout=30, opener=None, addon_version=None, set_id=None):
@@ -807,6 +900,159 @@ def move_cards_to_deck(col, note, deck_id):
     """
     if hasattr(col, "set_deck"):
         col.set_deck([c.id for c in note.cards()], deck_id)
+
+
+# anki-archive-sync: collection operation helpers for the archive phase.
+# See ADR-1 (public Anki APIs) and ADR-4 (tracking tag) in
+# docs/sdlc/2026-12-30-anki-archive-sync/research.md.
+
+ARCHIVE_SUSPEND_TAG = "ga_arch_suspended"
+
+
+def suspend_note_cards(col, note):
+    """Suspend all cards of a note via the public scheduler API."""
+    card_ids = [c.id for c in note.cards()]
+    if card_ids:
+        col.sched.suspend_cards(card_ids)
+
+
+def unsuspend_note_cards(col, note):
+    """Unsuspend all cards of a note via the public scheduler API."""
+    card_ids = [c.id for c in note.cards()]
+    if card_ids:
+        col.sched.unsuspend_cards(card_ids)
+
+
+def delete_notes_by_tag(col, tag):
+    """Find notes by tag and delete them via col.remove_notes().
+    Returns the count deleted. Used ONLY for global tombstones
+    (scope == "global", ADR-6)."""
+    note_ids = col.find_notes("tag:%s" % tag)
+    if note_ids:
+        col.remove_notes(note_ids)
+    return len(note_ids)
+
+
+def apply_archive_signal(col, archived_payload):
+    """Process the archived payload against the collection.
+
+    - words: suspend cards, add ARCHIVE_SUSPEND_TAG to note
+    - tombstones with scope='global': delete notes (ADR-6 exception)
+    - tombstones with scope='set:<id>': suspend cards only (ADR-6)
+    - sets array: informational only (server cascades to words)
+
+    All entry ids are validated with sanitize_entry_id() before use.
+    Returns {"suspended": n, "deleted": n, "skipped": n}.
+    """
+    result = {"suspended": 0, "deleted": 0, "skipped": 0}
+    payload = archived_payload or {}
+
+    def _suspend_by_entry_id(entry_id):
+        """Find notes by ga_<id> or lls_<id> tag, suspend cards, add
+        tracking tag. Returns True if a note was found, False otherwise."""
+        tag = "ga_%s" % entry_id
+        old_tag = "lls_%s" % entry_id
+        note_ids = col.find_notes("tag:%s" % tag) or col.find_notes("tag:%s" % old_tag)
+        if not note_ids:
+            return False
+        note = col.get_note(note_ids[0])
+        suspend_note_cards(col, note)
+        if ARCHIVE_SUSPEND_TAG not in note.tags:
+            note.tags = note.tags + [ARCHIVE_SUSPEND_TAG]
+            col.update_note(note)
+        return True
+
+    # words: suspend cards + tracking tag
+    for entry in payload.get("words") or []:
+        if not isinstance(entry, dict):
+            result["skipped"] += 1
+            continue
+        raw_id = entry.get("id")
+        try:
+            entry_id = sanitize_entry_id(raw_id)
+        except SyncError:
+            result["skipped"] += 1
+            continue
+        if _suspend_by_entry_id(entry_id):
+            result["suspended"] += 1
+        else:
+            result["skipped"] += 1
+
+    # tombstones: global → delete, set → suspend only (ADR-6)
+    for tomb in payload.get("tombstones") or []:
+        if not isinstance(tomb, dict):
+            result["skipped"] += 1
+            continue
+        raw_id = tomb.get("entryId")
+        scope = tomb.get("scope")
+        try:
+            entry_id = sanitize_entry_id(raw_id)
+        except SyncError:
+            result["skipped"] += 1
+            continue
+        if scope == "global":
+            deleted = delete_notes_by_tag(col, "ga_%s" % entry_id)
+            if deleted:
+                result["deleted"] += deleted
+            else:
+                result["skipped"] += 1
+        elif scope and scope.startswith("set:"):
+            if _suspend_by_entry_id(entry_id):
+                result["suspended"] += 1
+            else:
+                result["skipped"] += 1
+        else:
+            result["skipped"] += 1
+
+    return result
+
+
+def unsuspend_restored(col, archived_payload):
+    """Unsuspend notes carrying ARCHIVE_SUSPEND_TAG whose entry is no
+    longer archived (restored on the server).
+
+    ADR-4: finds notes by tag:ga_arch_suspended, extracts the entry id
+    from their ga_<id> tag (cross-referenced sibling tag), and unsuspends
+    those NOT in the archived words list and NOT in a global tombstone.
+    Removes the tracking tag when unsuspending.
+
+    Returns the unsuspended count.
+    """
+    payload = archived_payload or {}
+    # Build the set of currently-archived entry ids
+    archived_ids = set()
+    for entry in payload.get("words") or []:
+        if isinstance(entry, dict) and entry.get("id"):
+            archived_ids.add(entry["id"])
+    # Build the set of globally-tombstoned entry ids (these will be
+    # deleted by apply_archive_signal, not unsuspended)
+    tombstoned_ids = set()
+    for tomb in payload.get("tombstones") or []:
+        if isinstance(tomb, dict) and tomb.get("scope") == "global" and tomb.get("entryId"):
+            tombstoned_ids.add(tomb["entryId"])
+
+    count = 0
+    note_ids = col.find_notes("tag:%s" % ARCHIVE_SUSPEND_TAG)
+    for nid in note_ids:
+        note = col.get_note(nid)
+        # Extract entry id from the ga_<id> or lls_<id> tag
+        entry_id = None
+        for tag in note.tags:
+            if tag.startswith("ga_") and tag != ARCHIVE_SUSPEND_TAG:
+                entry_id = tag[3:]
+                break
+            if tag.startswith("lls_"):
+                entry_id = tag[4:]
+                break
+        if entry_id is None:
+            continue  # cannot cross-reference — skip
+        if entry_id in archived_ids or entry_id in tombstoned_ids:
+            continue  # still archived or will be deleted
+        unsuspend_note_cards(col, note)
+        note.tags = [t for t in note.tags if t != ARCHIVE_SUSPEND_TAG]
+        col.update_note(note)
+        count += 1
+    return count
 
 
 def _media_has(col, filename):
@@ -1364,8 +1610,31 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         if out["need_audio"]:
             pending.append({"result": out["result"], "payload": out["payload"], "need_audio": out["need_audio"], "set_id": s.get("id")})
 
+    # ---- Archive phase (ADR-2: after notes, before audio) ----
+    # Consumes the server's archive signal: suspends cards for archived
+    # entries, unsuspends restored ones, deletes notes for global
+    # clear-all tombstones. A 404 (old server) or any SyncError skips
+    # the archive phase without aborting the sync.
+    archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0}
+    try:
+        archived_payload = pull_archived_all(
+            server_url, token, timeout=timeout, opener=opener, addon_version=addon_version,
+        )
+        if archived_payload is not None:
+            applied = apply_archive_signal(col, archived_payload)
+            unsuspended = unsuspend_restored(col, archived_payload)
+            archive_result["suspended"] = applied["suspended"]
+            archive_result["deleted"] = applied["deleted"]
+            archive_result["skipped"] = applied["skipped"]
+            archive_result["unsuspended"] = unsuspended
+    except (TokenInvalidError, TokenExpiredError):
+        raise  # token errors always propagate
+    except SyncError as e:
+        # Archive phase failure should NOT abort the sync — log and continue.
+        failures.append({"deck": "Archive", "error": str(e)})
+
     if not pending:
-        return {"decks": decks, "failures": failures}
+        return {"decks": decks, "failures": failures, "archive": archive_result}
 
     # ---- Phase 2: audio for the notes that still need it ----
     audio_total = sum(len(p["need_audio"]) for p in pending)
@@ -1404,4 +1673,4 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
             item["result"]["skipped_audio"] += written["skipped"]
             audio_done = base + len(chunk)
             emit(audio_done, audio_total, PHASE_AUDIO)
-    return {"decks": decks, "failures": failures}
+    return {"decks": decks, "failures": failures, "archive": archive_result}

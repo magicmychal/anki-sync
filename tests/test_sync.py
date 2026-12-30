@@ -120,6 +120,7 @@ class FakeCard:
         self.id = card_id
         self.did = did
         self.ord = ord
+        self.suspended = False
 
 
 class FakeNote:
@@ -204,6 +205,27 @@ class FakeMedia:
         self.files[filename] = bytes(data)
 
 
+class FakeSched:
+    """Mirrors the real col.sched scheduler API for suspend/unsuspend."""
+
+    def __init__(self, col):
+        self._col = col
+
+    def suspend_cards(self, card_ids):
+        ids = set(card_ids)
+        for note in self._col.notes:
+            for card in note._cards:
+                if card.id in ids:
+                    card.suspended = True
+
+    def unsuspend_cards(self, card_ids):
+        ids = set(card_ids)
+        for note in self._col.notes:
+            for card in note._cards:
+                if card.id in ids:
+                    card.suspended = False
+
+
 class FakeCollection:
     def __init__(self):
         self.models = FakeModels()
@@ -211,6 +233,7 @@ class FakeCollection:
         self.media = FakeMedia()
         self.notes = []
         self._next_id = 1
+        self.sched = FakeSched(self)
 
     def new_note(self, model):
         return FakeNote(model)
@@ -234,6 +257,10 @@ class FakeCollection:
         ids = set(card_ids)
         for note in self.notes:
             note._cards = [c for c in note._cards if c.id not in ids]
+
+    def remove_notes(self, note_ids):
+        ids = set(note_ids)
+        self.notes = [n for n in self.notes if n.id not in ids]
 
     def set_deck(self, card_ids, deck_id):
         for note in self.notes:
@@ -1369,12 +1396,20 @@ def _global_entries():
     return [_entry("g1", "der Arzt", "doctor"), _entry("g2", "das Brot", "bread")]
 
 
-def _standard_routes(sets=None, set_handlers=None):
+def _standard_routes(sets=None, set_handlers=None, archived=None):
     routes = [("/api/anki-sync/sets", _ok({"sets": sets if sets is not None else []}))]
     routes.append(("/api/anki-sync/glossary", _ok(_page(GLOBAL_DECK, _global_entries()))))
+    # anki-archive-sync: the archived endpoint. Default is 404 (old server)
+    # so existing tests keep their behavior. Tests can override with a
+    # specific archived payload.
+    if archived is None:
+        routes.append(("/api/anki-sync/archived", _http_error(404)))
+    else:
+        routes.append(("/api/anki-sync/archived", _ok(archived)))
     for sid, handler in (set_handlers or {}).items():
         routes.append(("set=" + sid, handler))
-    # order matters: set=... keys must be checked before the bare glossary key
+    # order matters: set=... keys must be checked before the bare glossary key.
+    # Keep the original sort so routes[1] is still the glossary route.
     routes.sort(key=lambda r: 0 if r[0].startswith("set=") else (1 if r[0] == "/api/anki-sync/sets" else 2))
     return routes
 
@@ -2183,3 +2218,796 @@ class ErrorMessageEscapingTests(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertNotIn("<img", msg)
         self.assertIn("&lt;img", msg)
+
+
+# anki-archive-sync (plan task 1): fake collection suspend/delete support
+class FakeCollectionSuspendDeleteTests(unittest.TestCase):
+    def _make_col_with_note(self):
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"},
+                     {"Name": "t2", "Front": "f2", "Back": "b2"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = ["ga_w1"]
+        col.add_note(note, 1)
+        return col, note
+
+    def test_fake_card_has_suspended_attribute(self):
+        col, note = self._make_col_with_note()
+        card = note.cards()[0]
+        self.assertFalse(card.suspended)
+
+    def test_sched_suspend_cards_sets_suspended(self):
+        col, note = self._make_col_with_note()
+        card_ids = [c.id for c in note.cards()]
+        col.sched.suspend_cards(card_ids)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+
+    def test_sched_unsuspend_cards_clears_suspended(self):
+        col, note = self._make_col_with_note()
+        card_ids = [c.id for c in note.cards()]
+        col.sched.suspend_cards(card_ids)
+        col.sched.unsuspend_cards(card_ids)
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+
+    def test_remove_notes_removes_notes_and_cards(self):
+        col, note = self._make_col_with_note()
+        self.assertEqual(len(col.notes), 1)
+        col.remove_notes([note.id])
+        self.assertEqual(len(col.notes), 0)
+
+
+# anki-archive-sync (plan task 2): pull_archived() and pull_archived_all()
+class PullArchivedTests(unittest.TestCase):
+    class _Res(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def _make_opener(self, responses):
+        """responses: list of (status, payload) tuples. Each call to the
+        opener returns the next response in order."""
+        calls = []
+
+        def opener(req, timeout=None):
+            calls.append(req.full_url)
+            idx = len(calls) - 1
+            if idx >= len(responses):
+                raise AssertionError("unexpected extra call: %s" % req.full_url)
+            status, payload = responses[idx]
+            if status is not None:
+                raise urllib.error.HTTPError(
+                    req.full_url, status, "err", {},
+                    io.BytesIO(json.dumps(payload or {}).encode()))
+            return self._Res(json.dumps(payload or {}).encode())
+
+        return opener, calls
+
+    def test_pull_archived_single_page(self):
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        opener, calls = self._make_opener([(None, payload)])
+        result = sync.pull_archived("https://app.example.com/", "tok",
+                                    opener=opener, addon_version="1.5.0")
+        self.assertEqual(result, payload)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("/api/anki-sync/archived", calls[0])
+
+    def test_pull_archived_404_returns_none(self):
+        opener, calls = self._make_opener([(404, {})])
+        result = sync.pull_archived("https://app.example.com/", "tok",
+                                    opener=opener)
+        self.assertIsNone(result)
+
+    def test_pull_archived_401_raises(self):
+        opener, calls = self._make_opener([
+            (401, {"error": {"code": "ANKI_SYNC_TOKEN_INVALID"}}),
+        ])
+        with self.assertRaises(sync.TokenInvalidError):
+            sync.pull_archived("https://app.example.com/", "tok",
+                               opener=opener)
+
+    def test_pull_archived_set_id_param(self):
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        opener, calls = self._make_opener([(None, payload)])
+        sync.pull_archived("https://app.example.com/", "tok",
+                           opener=opener, set_id="s1")
+        self.assertIn("set=s1", calls[0])
+
+    def test_pull_archived_offset_limit_params(self):
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        opener, calls = self._make_opener([(None, payload)])
+        sync.pull_archived("https://app.example.com/", "tok",
+                           opener=opener, offset=50, limit=200)
+        self.assertIn("offset=50", calls[0])
+        self.assertIn("limit=200", calls[0])
+
+    def test_pull_archived_all_single_page(self):
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "w9", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        opener, calls = self._make_opener([(None, payload)])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener)
+        self.assertEqual(result["sets"], payload["sets"])
+        self.assertEqual(result["words"], payload["words"])
+        self.assertEqual(result["tombstones"], payload["tombstones"])
+        self.assertEqual(result["total"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_pull_archived_all_multi_page_words_only(self):
+        """Server paginates words only. sets/tombstones on later pages are
+        ignored. words accumulate across pages."""
+        page1 = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234},
+                      {"id": "w2", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "t1", "scope": "global", "deletedAt": 1234}],
+            "total": 3,
+        }
+        page2 = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],  # repeated, ignored
+            "words": [{"id": "w3", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "t1", "scope": "global", "deletedAt": 1234}],  # repeated, ignored
+            "total": 3,
+        }
+        opener, calls = self._make_opener([(None, page1), (None, page2)])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener, page_size=2)
+        self.assertEqual(len(result["words"]), 3)
+        self.assertEqual([w["id"] for w in result["words"]], ["w1", "w2", "w3"])
+        # sets and tombstones from first page only
+        self.assertEqual(len(result["sets"]), 1)
+        self.assertEqual(len(result["tombstones"]), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("offset=0", calls[0])
+        self.assertIn("offset=2", calls[1])
+
+    def test_pull_archived_all_404_returns_none(self):
+        opener, calls = self._make_opener([(404, {})])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener)
+        self.assertIsNone(result)
+
+    def test_pull_archived_all_stops_on_empty_page(self):
+        page1 = {
+            "sets": [], "words": [{"id": "w1", "setId": None, "archivedAt": 1}],
+            "tombstones": [], "total": 5,
+        }
+        page2 = {"sets": [], "words": [], "tombstones": [], "total": 5}
+        opener, calls = self._make_opener([(None, page1), (None, page2)])
+        result = sync.pull_archived_all("https://app.example.com/", "tok",
+                                        opener=opener, page_size=1)
+        self.assertEqual(len(result["words"]), 1)
+        self.assertEqual(len(calls), 2)
+
+
+# anki-archive-sync (plan task 3): collection operation helpers
+class CollectionHelperTests(unittest.TestCase):
+    def _make_col_with_note(self, tags=None):
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"},
+                     {"Name": "t2", "Front": "f2", "Back": "b2"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = tags or ["ga_w1"]
+        col.add_note(note, 1)
+        return col, note
+
+    def test_archive_suspend_tag_constant(self):
+        self.assertEqual(sync.ARCHIVE_SUSPEND_TAG, "ga_arch_suspended")
+
+    def test_suspend_note_cards_suspends_all_cards(self):
+        col, note = self._make_col_with_note()
+        sync.suspend_note_cards(col, note)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+
+    def test_unsuspend_note_cards_unsuspends_all_cards(self):
+        col, note = self._make_col_with_note()
+        sync.suspend_note_cards(col, note)
+        sync.unsuspend_note_cards(col, note)
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+
+    def test_delete_notes_by_tag_removes_matching_notes(self):
+        col, note = self._make_col_with_note(tags=["ga_w1"])
+        # Create a second note with a different id in the same collection
+        model = col.models.by_name("genau.academy")
+        note2 = col.new_note(model)
+        note2.tags = ["ga_w2"]
+        col.add_note(note2, 1)
+        self.assertEqual(len(col.notes), 2)
+        count = sync.delete_notes_by_tag(col, "ga_w1")
+        self.assertEqual(count, 1)
+        self.assertEqual(len(col.notes), 1)
+        self.assertEqual(col.notes[0].tags, ["ga_w2"])
+
+    def test_delete_notes_by_tag_no_match_returns_zero(self):
+        col, note = self._make_col_with_note(tags=["ga_w1"])
+        count = sync.delete_notes_by_tag(col, "ga_nonexistent")
+        self.assertEqual(count, 0)
+        self.assertEqual(len(col.notes), 1)
+
+
+# anki-archive-sync (plan task 4): apply_archive_signal()
+class ApplyArchiveSignalTests(unittest.TestCase):
+    def _make_col_with_notes(self, tag_ids):
+        """tag_ids: list of entry ids like ['w1', 'w2']. Creates a note
+        for each with the ga_<id> tag."""
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        for eid in tag_ids:
+            note = col.new_note(model)
+            note.tags = ["ga_%s" % eid]
+            col.add_note(note, 1)
+        return col
+
+    def test_word_archived_suspends_cards_and_adds_tracking_tag(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 0)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_global_tombstone_deletes_note(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w1", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 0)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(len(col.notes), 0)
+
+    def test_set_tombstone_suspends_not_deletes(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w1", "scope": "set:s1", "deletedAt": 1234}],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(len(col.notes), 1)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_invalid_entry_id_skipped(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [{"id": "bad/id!", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 0)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 1)
+        # w1 note is untouched
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+
+    def test_tombstone_for_nonexistent_note_skipped(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w999", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 0)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(len(col.notes), 1)
+
+    def test_legacy_lls_tag_found(self):
+        col = self._make_col_with_notes([])
+        model = col.models.by_name("genau.academy")
+        note = col.new_note(model)
+        note.tags = ["lls_w1"]
+        col.add_note(note, 1)
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_set_word_with_setId_suspends_matching_note(self):
+        """AC2: archived payload word with setId suspends the matching
+        set-word note. The setId is informational — lookup is by ga_<id>
+        tag regardless."""
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": "s1", "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_whole_set_archived_suspends_all_word_notes(self):
+        """AC3: archived payload for a whole set suspends all affected
+        word notes. The server cascades set archival to words, so all
+        word ids appear in the words array."""
+        col = self._make_col_with_notes(["w1", "w2", "w3"])
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [
+                {"id": "w1", "setId": "s1", "archivedAt": 1234},
+                {"id": "w2", "setId": "s1", "archivedAt": 1234},
+                {"id": "w3", "setId": "s1", "archivedAt": 1234},
+            ],
+            "tombstones": [],
+            "total": 3,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 3)
+        self.assertEqual(result["deleted"], 0)
+        for note in col.notes:
+            for card in note.cards():
+                self.assertTrue(card.suspended)
+            self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_manual_unsuspend_resuspended_on_next_archive_processing(self):
+        """AC9: user manually unsuspends a card, but the next archive
+        processing re-suspends it (the add-on enforces archive state)."""
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        # First pass: suspend
+        sync.apply_archive_signal(col, payload)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        # User manually unsuspends
+        for card in note.cards():
+            card.suspended = False
+        # Second pass: re-suspend (enforcing archive state)
+        sync.apply_archive_signal(col, payload)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+
+
+# anki-archive-sync (plan task 5): unsuspend_restored()
+class UnsuspendRestoredTests(unittest.TestCase):
+    def _make_col_with_suspended_note(self, entry_id="w1"):
+        """Creates a note with ga_<id> tag, ga_arch_suspended tag, and
+        suspended cards — simulating a note suspended by a previous sync."""
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = ["ga_%s" % entry_id, "ga_arch_suspended"]
+        col.add_note(note, 1)
+        for card in note.cards():
+            card.suspended = True
+        return col, note
+
+    def test_restored_entry_unsuspended_and_tag_removed(self):
+        col, note = self._make_col_with_suspended_note("w1")
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 1)
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", note.tags)
+        self.assertIn("ga_w1", note.tags)  # ga_<id> tag preserved
+
+    def test_still_archived_stays_suspended(self):
+        col, note = self._make_col_with_suspended_note("w1")
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 0)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_global_tombstone_entry_not_unsuspended(self):
+        """An entry in a global tombstone should not be unsuspended —
+        it will be deleted by apply_archive_signal()."""
+        col, note = self._make_col_with_suspended_note("w1")
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w1", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 0)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_note_without_ga_tag_skipped(self):
+        """A note with ga_arch_suspended but no ga_<id> tag cannot be
+        cross-referenced — skip it."""
+        col, note = self._make_col_with_suspended_note("w1")
+        note.tags = ["ga_arch_suspended"]  # remove ga_<id> tag
+        payload = {"sets": [], "words": [], "tombstones": [], "total": 0}
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 0)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_multiple_notes_mixed_states(self):
+        col, note1 = self._make_col_with_suspended_note("w1")
+        # Add a second suspended note for w2
+        model = col.models.by_name("genau.academy")
+        note2 = col.new_note(model)
+        note2.tags = ["ga_w2", "ga_arch_suspended"]
+        col.add_note(note2, 1)
+        for card in note2.cards():
+            card.suspended = True
+        # w1 restored (not in archived list), w2 still archived
+        payload = {
+            "sets": [],
+            "words": [{"id": "w2", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        count = sync.unsuspend_restored(col, payload)
+        self.assertEqual(count, 1)
+        # w1 unsuspended
+        for card in note1.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", note1.tags)
+        # w2 still suspended
+        for card in note2.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note2.tags)
+
+
+# anki-archive-sync (plan task 6): sync_all() archive phase integration
+class SyncAllArchiveTests(unittest.TestCase):
+    def test_archived_404_skips_archive_phase(self):
+        """Old server without the archived endpoint: sync completes,
+        archive key is all zeros, existing behavior preserved."""
+        routes = _standard_routes()  # archived defaults to 404
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(result["failures"], [])
+        self.assertIn("archive", result)
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        # existing behavior: notes were created
+        self.assertEqual(len(col.notes), 2)
+
+    def test_archived_words_suspend_cards(self):
+        """Archived endpoint returns a word: its cards are suspended,
+        counts appear in the result."""
+        # First, sync normally to create the notes
+        routes = _standard_routes()
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(len(col.notes), 2)
+
+        # Now sync with an archived endpoint that archives g1
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        routes2 = _standard_routes(archived=archived_payload)
+        opener2, calls2 = _router(routes2)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(result["archive"]["suspended"], 1)
+        self.assertEqual(result["archive"]["deleted"], 0)
+        self.assertEqual(result["archive"]["unsuspended"], 0)
+        # g1's cards are suspended
+        g1_note = next(n for n in col.notes if "ga_g1" in n.tags)
+        for card in g1_note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", g1_note.tags)
+
+    def test_archived_global_tombstone_deletes_note(self):
+        """Archived endpoint returns a global tombstone: the note is
+        deleted, counts appear in the result."""
+        routes = _standard_routes()
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        self.assertEqual(len(col.notes), 2)
+
+        archived_payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "g1", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        routes2 = _standard_routes(archived=archived_payload)
+        opener2, calls2 = _router(routes2)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(result["archive"]["deleted"], 1)
+        self.assertEqual(result["archive"]["suspended"], 0)
+        self.assertEqual(len(col.notes), 1)  # g1 deleted, g2 remains
+
+    def test_restored_entry_unsuspended(self):
+        """A note suspended by a previous sync, now restored: unsuspended
+        on the next sync."""
+        # First sync with an archived endpoint that suspends g1
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        routes1 = _standard_routes(archived=archived_payload)
+        opener1, calls1 = _router(routes1)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener1)
+        g1_note = next(n for n in col.notes if "ga_g1" in n.tags)
+        for card in g1_note.cards():
+            self.assertTrue(card.suspended)
+
+        # Second sync: g1 restored (archived endpoint returns empty)
+        routes2 = _standard_routes(archived={"sets": [], "words": [], "tombstones": [], "total": 0})
+        opener2, calls2 = _router(routes2)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        self.assertEqual(result["archive"]["unsuspended"], 1)
+        for card in g1_note.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", g1_note.tags)
+
+    def test_archive_phase_error_does_not_abort_sync(self):
+        """If the archived endpoint returns a 500, the sync continues
+        (failure logged, not fatal)."""
+        routes = _standard_routes()
+        # Replace the archived route with a 500 error
+        routes = [(k, h) for k, h in routes if k != "/api/anki-sync/archived"]
+        routes.append(("/api/anki-sync/archived", _http_error(500)))
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        # Sync should still complete (notes created)
+        self.assertEqual(len(col.notes), 2)
+        # The archive failure should be logged
+        self.assertTrue(any(f["deck"] == "Archive" for f in result["failures"]))
+        # archive counts are all zero
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+
+    def test_ac1a_fields_not_updated_while_archived(self):
+        """AC1a: re-sync while entry remains archived; note fields are
+        unchanged. The server filters archived entries from the glossary
+        pull, so the note is not in the pull payload and its fields are
+        not updated."""
+        # First sync: both entries active, nothing archived
+        routes1 = _standard_routes(archived={"sets": [], "words": [], "tombstones": [], "total": 0})
+        opener1, _ = _router(routes1)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener1)
+        self.assertEqual(len(col.notes), 2)
+        g1 = next(n for n in col.notes if "ga_g1" in n.tags)
+        original_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        original_word = original_fields["Word"]
+        original_translation = original_fields["Translation"]
+
+        # Second sync: g1 is archived on the server. The glossary pull
+        # filters g1 out (server-side), archived endpoint shows it.
+        # We simulate this by returning a glossary with only g2.
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        # Custom routes: glossary returns only g2 (g1 filtered server-side)
+        routes2 = [
+            ("/api/anki-sync/sets", _ok({"sets": []})),
+            ("/api/anki-sync/glossary", _ok(_page(GLOBAL_DECK, [_entry("g2", "das Brot", "bread")]))),
+            ("/api/anki-sync/archived", _ok(archived_payload)),
+        ]
+        opener2, _ = _router(routes2)
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+
+        # g1's cards are suspended
+        for card in g1.cards():
+            self.assertTrue(card.suspended)
+        # g1's fields are UNCHANGED (not in the pull payload)
+        current_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        self.assertEqual(current_fields["Word"], original_word)
+        self.assertEqual(current_fields["Translation"], original_translation)
+
+    def test_ac10_restore_unsuspend_then_field_updates_propagate(self):
+        """AC10: restore the entry, unsuspend it, then process an active
+        payload with updated fields and assert those updates propagate."""
+        # First sync: g1 active, fields A
+        routes1 = _standard_routes(archived={"sets": [], "words": [], "tombstones": [], "total": 0})
+        opener1, _ = _router(routes1)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener1)
+        g1 = next(n for n in col.notes if "ga_g1" in n.tags)
+        initial_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        self.assertEqual(initial_fields["Word"], "der Arzt")
+
+        # Second sync: g1 archived → cards suspended
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        routes2 = _standard_routes(archived=archived_payload)
+        opener2, _ = _router(routes2)
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        for card in g1.cards():
+            self.assertTrue(card.suspended)
+
+        # Third sync: g1 restored (archived endpoint empty), glossary
+        # returns g1 with UPDATED fields
+        routes3 = [
+            ("/api/anki-sync/sets", _ok({"sets": []})),
+            ("/api/anki-sync/glossary", _ok(_page(GLOBAL_DECK, [
+                _entry("g1", "der Hausarzt", "family doctor"),
+                _entry("g2", "das Brot", "bread"),
+            ]))),
+            ("/api/anki-sync/archived", _ok({"sets": [], "words": [], "tombstones": [], "total": 0})),
+        ]
+        opener3, _ = _router(routes3)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener3)
+
+        # g1 unsuspended (restored)
+        for card in g1.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", g1.tags)
+        # g1's fields UPDATED (entry is active again, in the pull payload)
+        updated_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        self.assertEqual(updated_fields["Word"], "der Hausarzt")
+        self.assertEqual(updated_fields["Translation"], "family doctor")
+        self.assertEqual(result["archive"]["unsuspended"], 1)
+
+
+# anki-archive-sync (plan task 7): result_message() archive counts display
+class ResultMessageArchiveTests(unittest.TestCase):
+    def _make_result(self, archive=None):
+        return {
+            "decks": [{
+                "deck": GLOBAL_DECK,
+                "total": 2,
+                "added": 2,
+                "updated": 0,
+                "already_present": 0,
+                "skipped_audio": 0,
+                "skipped_invalid": 0,
+            }],
+            "failures": [],
+            "archive": archive or {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0},
+        }
+
+    def test_no_archive_counts_no_archive_section(self):
+        result = self._make_result()
+        msg = sync.result_message(result)
+        self.assertNotIn("Archive:", msg)
+
+    def test_missing_archive_key_no_error(self):
+        """Old result format without the archive key should not error."""
+        result = {
+            "decks": [{
+                "deck": GLOBAL_DECK,
+                "total": 2,
+                "added": 2,
+                "updated": 0,
+                "already_present": 0,
+                "skipped_audio": 0,
+                "skipped_invalid": 0,
+            }],
+            "failures": [],
+        }
+        msg = sync.result_message(result)
+        self.assertNotIn("Archive:", msg)
+        self.assertIn("Sync complete", msg)
+
+    def test_suspended_count_shows_archive_section(self):
+        result = self._make_result({"suspended": 3, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("3 suspended", msg)
+        # Only "suspended" should appear in the Archive section
+        archive_section = msg.split("Archive:")[1]
+        self.assertNotIn("unsuspended", archive_section)
+        self.assertNotIn("deleted", archive_section)
+
+    def test_unsuspended_count_shows_archive_section(self):
+        result = self._make_result({"suspended": 0, "unsuspended": 2, "deleted": 0, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("2 unsuspended", msg)
+
+    def test_deleted_count_shows_archive_section(self):
+        result = self._make_result({"suspended": 0, "unsuspended": 0, "deleted": 1, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("1 deleted", msg)
+
+    def test_multiple_counts_all_shown(self):
+        result = self._make_result({"suspended": 3, "unsuspended": 2, "deleted": 1, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("Archive:", msg)
+        self.assertIn("3 suspended", msg)
+        self.assertIn("2 unsuspended", msg)
+        self.assertIn("1 deleted", msg)
