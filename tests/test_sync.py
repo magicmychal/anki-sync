@@ -2445,3 +2445,123 @@ class CollectionHelperTests(unittest.TestCase):
         count = sync.delete_notes_by_tag(col, "ga_nonexistent")
         self.assertEqual(count, 0)
         self.assertEqual(len(col.notes), 1)
+
+
+# anki-archive-sync (plan task 4): apply_archive_signal()
+class ApplyArchiveSignalTests(unittest.TestCase):
+    def _make_col_with_notes(self, tag_ids):
+        """tag_ids: list of entry ids like ['w1', 'w2']. Creates a note
+        for each with the ga_<id> tag."""
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in ["Word", "Translation", "SentenceTarget", "SentenceTrans", "Audio"]:
+            col.models.add_field(model, col.models.new_field(name))
+        for tmpl in [{"Name": "t1", "Front": "f", "Back": "b"}]:
+            t = col.models.new_template(tmpl["Name"])
+            t["qfmt"] = tmpl["Front"]
+            t["afmt"] = tmpl["Back"]
+            col.models.add_template(model, t)
+        col.models.add_dict(model)
+        for eid in tag_ids:
+            note = col.new_note(model)
+            note.tags = ["ga_%s" % eid]
+            col.add_note(note, 1)
+        return col
+
+    def test_word_archived_suspends_cards_and_adds_tracking_tag(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 0)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_global_tombstone_deletes_note(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w1", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 0)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(len(col.notes), 0)
+
+    def test_set_tombstone_suspends_not_deletes(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w1", "scope": "set:s1", "deletedAt": 1234}],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 0)
+        self.assertEqual(len(col.notes), 1)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_invalid_entry_id_skipped(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [{"id": "bad/id!", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 0)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 1)
+        # w1 note is untouched
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertFalse(card.suspended)
+
+    def test_tombstone_for_nonexistent_note_skipped(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [],
+            "tombstones": [{"entryId": "w999", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 0)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["skipped"], 1)
+        self.assertEqual(len(col.notes), 1)
+
+    def test_legacy_lls_tag_found(self):
+        col = self._make_col_with_notes([])
+        model = col.models.by_name("genau.academy")
+        note = col.new_note(model)
+        note.tags = ["lls_w1"]
+        col.add_note(note, 1)
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)

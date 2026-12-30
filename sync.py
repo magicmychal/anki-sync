@@ -921,6 +921,80 @@ def delete_notes_by_tag(col, tag):
     return len(note_ids)
 
 
+def apply_archive_signal(col, archived_payload):
+    """Process the archived payload against the collection.
+
+    - words: suspend cards, add ARCHIVE_SUSPEND_TAG to note
+    - tombstones with scope='global': delete notes (ADR-6 exception)
+    - tombstones with scope='set:<id>': suspend cards only (ADR-6)
+    - sets array: informational only (server cascades to words)
+
+    All entry ids are validated with sanitize_entry_id() before use.
+    Returns {"suspended": n, "deleted": n, "skipped": n}.
+    """
+    result = {"suspended": 0, "deleted": 0, "skipped": 0}
+    payload = archived_payload or {}
+
+    def _suspend_by_entry_id(entry_id):
+        """Find notes by ga_<id> or lls_<id> tag, suspend cards, add
+        tracking tag. Returns True if a note was found, False otherwise."""
+        tag = "ga_%s" % entry_id
+        old_tag = "lls_%s" % entry_id
+        note_ids = col.find_notes("tag:%s" % tag) or col.find_notes("tag:%s" % old_tag)
+        if not note_ids:
+            return False
+        note = col.get_note(note_ids[0])
+        suspend_note_cards(col, note)
+        if ARCHIVE_SUSPEND_TAG not in note.tags:
+            note.tags = note.tags + [ARCHIVE_SUSPEND_TAG]
+            col.update_note(note)
+        return True
+
+    # words: suspend cards + tracking tag
+    for entry in payload.get("words") or []:
+        if not isinstance(entry, dict):
+            result["skipped"] += 1
+            continue
+        raw_id = entry.get("id")
+        try:
+            entry_id = sanitize_entry_id(raw_id)
+        except SyncError:
+            result["skipped"] += 1
+            continue
+        if _suspend_by_entry_id(entry_id):
+            result["suspended"] += 1
+        else:
+            result["skipped"] += 1
+
+    # tombstones: global → delete, set → suspend only (ADR-6)
+    for tomb in payload.get("tombstones") or []:
+        if not isinstance(tomb, dict):
+            result["skipped"] += 1
+            continue
+        raw_id = tomb.get("entryId")
+        scope = tomb.get("scope")
+        try:
+            entry_id = sanitize_entry_id(raw_id)
+        except SyncError:
+            result["skipped"] += 1
+            continue
+        if scope == "global":
+            deleted = delete_notes_by_tag(col, "ga_%s" % entry_id)
+            if deleted:
+                result["deleted"] += deleted
+            else:
+                result["skipped"] += 1
+        elif scope and scope.startswith("set:"):
+            if _suspend_by_entry_id(entry_id):
+                result["suspended"] += 1
+            else:
+                result["skipped"] += 1
+        else:
+            result["skipped"] += 1
+
+    return result
+
+
 def _media_has(col, filename):
     """Whether the collection already holds `filename` (old managers: on disk)."""
     import os
