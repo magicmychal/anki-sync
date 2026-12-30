@@ -15,8 +15,10 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.error
+from unittest import mock
 import zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -122,6 +124,9 @@ class FakeCard:
         self.ord = ord
         self.suspended = False
 
+    def current_deck_id(self):
+        return self.did
+
 
 class FakeNote:
     def __init__(self, model):
@@ -134,6 +139,15 @@ class FakeNote:
 
     def __setitem__(self, field_name, value):
         self.fields[self.model["flds"].index(next(f for f in self.model["flds"] if f["name"] == field_name))] = value
+
+    def __getitem__(self, field_name):
+        return self.fields[self.model["flds"].index(next(f for f in self.model["flds"] if f["name"] == field_name))]
+
+    def keys(self):
+        return [field["name"] for field in self.model["flds"]]
+
+    def __contains__(self, field_name):
+        return field_name in self.keys()
 
     def cards(self):
         return list(self._cards)
@@ -164,45 +178,163 @@ class FakeModels:
     def add_dict(self, model):
         self.models[model["name"]] = model
 
+    def _sync_name_keys(self):
+        for key, model in list(self.models.items()):
+            if key != model["name"]:
+                del self.models[key]
+                self.models[model["name"]] = model
+
     def update_dict(self, model):
         self.saved = getattr(self, "saved", 0) + 1
         self.models[model["name"]] = model
+        self._sync_name_keys()
 
     def save(self, model=None, **kwargs):
         self.saved = getattr(self, "saved", 0) + 1
+        self._sync_name_keys()
 
 
 class FakeDecks:
     def __init__(self):
         self.names = {}
+        self.types = {}
+        self.rename_calls = []
+        self.remove_calls = []
+        self._col = None
 
     def id(self, name):
         if name not in self.names:
             self.names[name] = len(self.names) + 1
         return self.names[name]
 
+    def id_for_name(self, name):
+        return self.names.get(name)
+
+    def by_name(self, name):
+        deck_id = self.names.get(name)
+        if deck_id is None:
+            return None
+        return {"id": deck_id, "name": name, "type": self.types.get(deck_id, 0)}
+
+    def all_names_and_ids(self):
+        return list(self.names.items())
+
+    def _resolve_id(self, deck_or_id):
+        if isinstance(deck_or_id, dict):
+            return deck_or_id["id"]
+        if isinstance(deck_or_id, int):
+            return deck_or_id
+        # The old implementation passed a name. Accepting it in the fake keeps
+        # the pre-Task-3 tests runnable; the new tests assert that IDs are used.
+        return self.names.get(deck_or_id)
+
+    def rename(self, deck_or_id, new_name):
+        self.rename_calls.append((deck_or_id, new_name))
+        deck_id = self._resolve_id(deck_or_id)
+        old_name = next((name for name, did in self.names.items() if did == deck_id), None)
+        if old_name is None:
+            raise KeyError(deck_or_id)
+        snapshot = list(self.names.items())
+        updates = {}
+        for name, did in snapshot:
+            if name == old_name or name.startswith(old_name + "::"):
+                updated = new_name + name[len(old_name):]
+                existing_id = self.names.get(updated)
+                if existing_id is not None and existing_id != did:
+                    raise ValueError("deck name collision: %s" % updated)
+                updates[name] = (updated, did)
+        for old in updates:
+            del self.names[old]
+        for updated, did in updates.values():
+            self.names[updated] = did
+
+    def remove(self, dids):
+        self.remove_calls.append(list(dids))
+        removed_ids = set()
+        for deck_id in dids:
+            old_name = next((name for name, did in self.names.items() if did == deck_id), None)
+            if old_name is None:
+                continue
+            removed_ids.add(deck_id)
+            for name, did in list(self.names.items()):
+                if did == deck_id or name.startswith(old_name + "::"):
+                    removed_ids.add(did)
+        for name, deck_id in list(self.names.items()):
+            if deck_id in removed_ids:
+                del self.names[name]
+                self.types.pop(deck_id, None)
+
+        col = getattr(self, "_col", None)
+        if col is not None:
+            affected_notes = set()
+            for note in col.notes:
+                kept_cards = []
+                for card in note._cards:
+                    if card.did in removed_ids:
+                        affected_notes.add(note.id)
+                    else:
+                        kept_cards.append(card)
+                note._cards = kept_cards
+            col.notes = [
+                note for note in col.notes
+                if not (note.id in affected_notes and not note._cards)
+                and not (getattr(note, "deck_id", None) in removed_ids and not note._cards)
+            ]
+
 
 class FakeMedia:
-    """Mirrors the modern backend: write_data (add_media_file) renames on a
-    name conflict instead of overwriting; trash_files removes the entry."""
+    """Mirrors the modern backend with a real temporary media directory.
+
+    The compatibility ``files`` dict remains available to existing tests;
+    ``dir()`` synchronizes it with disk so the public Anki 2.1.50 media API
+    can be exercised without relying on the fake-only ``files()`` method.
+    """
 
     def __init__(self):
         self.files = {}
         self.trashed = []
+        self._tempdir = tempfile.TemporaryDirectory()
+
+    def _path(self, filename):
+        return os.path.join(self._tempdir.name, filename)
+
+    def dir(self):
+        # Files assigned through the compatibility dict become real files;
+        # files created directly in the directory become visible in ``files``.
+        for filename, data in self.files.items():
+            path = self._path(filename)
+            if not os.path.exists(path):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "wb") as f:
+                    f.write(bytes(data))
+        for filename in os.listdir(self._tempdir.name):
+            path = self._path(filename)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    self.files[filename] = f.read()
+        return self._tempdir.name
 
     def have(self, filename):
-        return filename in self.files
+        return filename in self.files or os.path.exists(self._path(filename))
 
     def trash_files(self, fnames):
         for f in fnames:
             self.trashed.append(f)
             self.files.pop(f, None)
+            path = self._path(f)
+            if os.path.exists(path):
+                os.remove(path)
 
     def write_data(self, filename, data):
-        if filename in self.files:  # backend renames instead of overwriting
+        if filename in self.files or os.path.exists(self._path(filename)):
+            # Backend renames instead of overwriting on a name conflict.
             root, dot, ext = filename.rpartition(".")
             filename = "%s_2%s%s" % (root, dot, ext)
         self.files[filename] = bytes(data)
+        path = self._path(filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(bytes(data))
 
 
 class FakeSched:
@@ -230,6 +362,7 @@ class FakeCollection:
     def __init__(self):
         self.models = FakeModels()
         self.decks = FakeDecks()
+        self.decks._col = self
         self.media = FakeMedia()
         self.notes = []
         self._next_id = 1
@@ -268,6 +401,14 @@ class FakeCollection:
                 if card.id in card_ids:
                     card.did = deck_id
 
+    def find_cards(self, query):
+        if query != "":
+            raise AssertionError("unexpected card query %r" % query)
+        return [card.id for note in self.notes for card in note._cards]
+
+    def get_card(self, card_id):
+        return next(card for note in self.notes for card in note._cards if card.id == card_id)
+
     def get_note(self, note_id):
         return next(n for n in self.notes if n.id == note_id)
 
@@ -277,11 +418,165 @@ class FakeCollection:
     def find_notes(self, query):
         if query.startswith("tag:"):
             tag = query[4:]
+            if tag.endswith("*"):
+                prefix = tag[:-1]
+                return [n.id for n in self.notes if any(t.startswith(prefix) for t in n.tags)]
             return [n.id for n in self.notes if tag in n.tags]
         if query.startswith("guid:"):
             guid = query[5:]
             return [n.id for n in self.notes if n.guid == guid]
         raise AssertionError("unexpected query %r" % query)
+
+
+class LegacyDetectionTests(unittest.TestCase):
+    def _add_note(self, col, tags):
+        model = col.models.new("genau.academy")
+        note = col.new_note(model)
+        note.tags = list(tags)
+        col.add_note(note, 1)
+        return note
+
+    def test_clean_collection_has_no_legacy_data(self):
+        col = FakeCollection()
+        self.assertFalse(sync.has_legacy_data(col))
+        self.assertEqual(sync._legacy_media_filenames(col), [])
+        self.assertEqual(sync._legacy_deck_name_id_pairs(col), [])
+
+    def test_legacy_notetype_is_detected(self):
+        col = FakeCollection()
+        model = col.models.new("LL Language Stories")
+        col.models.add_dict(model)
+        self.assertTrue(sync.has_legacy_data(col))
+
+    def test_legacy_notetype_migration_is_idempotent(self):
+        col = FakeCollection()
+        model = col.models.new("LL Language Stories")
+        col.models.add_dict(model)
+
+        with mock.patch.object(col.models, "save", side_effect=AssertionError("save should not be called")):
+            sync.migrate_notetype(col)
+
+        self.assertIsNone(col.models.by_name("LL Language Stories"))
+        self.assertFalse(sync.has_legacy_data(col))
+
+    def test_legacy_deck_is_detected(self):
+        col = FakeCollection()
+        deck_id = col.decks.id("Language Skill Up::German")
+        self.assertTrue(sync.has_legacy_data(col))
+        self.assertEqual(
+            sync._legacy_deck_name_id_pairs(col),
+            [("Language Skill Up::German", deck_id)],
+        )
+
+    def test_legacy_tag_is_detected(self):
+        col = FakeCollection()
+        self._add_note(col, ["lls_w1"])
+        self.assertTrue(sync.has_legacy_data(col))
+
+    def test_legacy_media_is_detected(self):
+        col = FakeCollection()
+        col.media.files["lls_b.mp3"] = b"b"
+        col.media.files["lls_a.mp3"] = b"a"
+        col.media.files["other.mp3"] = b"other"
+        with open(os.path.join(col.media.dir(), "lls_disk.mp3"), "wb") as f:
+            f.write(b"disk")
+        self.assertTrue(sync.has_legacy_data(col))
+        self.assertEqual(
+            sync._legacy_media_filenames(col),
+            ["lls_a.mp3", "lls_b.mp3", "lls_disk.mp3"],
+        )
+
+    def test_detection_does_not_mutate_collection(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        model = col.models.new("LL Language Stories")
+        col.models.add_dict(model)
+        self._add_note(col, ["lls_w1"])
+        col.media.files["lls_w1.mp3"] = b"old"
+        before_decks = dict(col.decks.names)
+        before_files = dict(col.media.files)
+        before_models = set(col.models.models)
+        before_tags = [list(note.tags) for note in col.notes]
+
+        self.assertTrue(sync.has_legacy_data(col))
+        sync._legacy_media_filenames(col)
+        sync._legacy_deck_name_id_pairs(col)
+
+        self.assertEqual(col.decks.names, before_decks)
+        self.assertEqual(col.media.files, before_files)
+        self.assertEqual(set(col.models.models), before_models)
+        self.assertEqual([list(note.tags) for note in col.notes], before_tags)
+        self.assertEqual(col.media.trashed, [])
+
+
+class MediaMigrationTests(unittest.TestCase):
+    def _collection_with_legacy_note(self):
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in sync.FIELD_NAMES:
+            col.models.add_field(model, col.models.new_field(name))
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = ["lls_w1"]
+        note["Audio"] = "lls_keep [sound:lls_w1.mp3]"
+        col.add_note(note, 1)
+        return col
+
+    def test_legacy_media_is_copied_without_deleting_old(self):
+        col = self._collection_with_legacy_note()
+        col.media.files["lls_w1.mp3"] = b"old audio"
+        media_dir = col.media.dir()
+
+        sync.migrate_notes_and_media(col)
+
+        with open(os.path.join(media_dir, "lls_w1.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"old audio")
+        with open(os.path.join(media_dir, "ga_w1.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"old audio")
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"old audio")
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"old audio")
+        self.assertEqual(col.notes[0].tags, ["ga_w1"])
+        self.assertEqual(col.notes[0]["Audio"], "lls_keep [sound:ga_w1.mp3]")
+
+    def test_existing_destination_is_not_overwritten(self):
+        col = self._collection_with_legacy_note()
+        col.media.files["lls_w1.mp3"] = b"old audio"
+        col.media.files["ga_w1.mp3"] = b"existing audio"
+        col.media.dir()
+
+        # Model a DB-only have(): the destination exists on disk but is not
+        # tracked by the media database.
+        with mock.patch.object(col.media, "have", return_value=False):
+            sync.migrate_notes_and_media(col)
+
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"existing audio")
+        self.assertNotIn("ga_w1_2.mp3", col.media.files)
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"old audio")
+        with open(os.path.join(col.media.dir(), "ga_w1.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"existing audio")
+
+    def test_media_migration_uses_public_2_1_50_surface(self):
+        col = self._collection_with_legacy_note()
+        delegate = col.media
+        delegate.files["lls_w1.mp3"] = b"old audio"
+        delegate.dir()
+
+        class PublicOnlyMedia:
+            def dir(self):
+                return delegate.dir()
+
+            def have(self, filename):
+                return delegate.have(filename)
+
+            def write_data(self, filename, data):
+                return delegate.write_data(filename, data)
+
+        # No files()/read_data() or files compatibility dict is exposed.
+        col.media = PublicOnlyMedia()
+        sync.migrate_notes_and_media(col)
+
+        self.assertEqual(delegate.files["ga_w1.mp3"], b"old audio")
+        self.assertEqual(delegate.files["lls_w1.mp3"], b"old audio")
 
 
 class SyncCoreTests(unittest.TestCase):
@@ -1412,6 +1707,360 @@ def _standard_routes(sets=None, set_handlers=None, archived=None):
     # Keep the original sort so routes[1] is still the glossary route.
     routes.sort(key=lambda r: 0 if r[0].startswith("set=") else (1 if r[0] == "/api/anki-sync/sets" else 2))
     return routes
+
+
+class MigrationProgressTests(unittest.TestCase):
+    def _run_with_events(self, col):
+        events = []
+        original_migrate = sync.migrate_collection
+
+        def wrapped_migrate(collection):
+            events.append(("migration", None))
+            return original_migrate(collection)
+
+        opener, _calls = _router(_standard_routes())
+        with mock.patch.object(sync, "migrate_collection", new=wrapped_migrate):
+            result = sync.sync_all(
+                col,
+                "https://app.example.com",
+                "t",
+                opener=opener,
+                on_progress=lambda done, total, label: events.append(("progress", label)),
+            )
+        return events, result
+
+    def test_legacy_sync_emits_migration_label_before_migration(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events, _result = self._run_with_events(col)
+        migration_index = events.index(("migration", None))
+        self.assertEqual(events[0], ("progress", sync.PHASE_MIGRATION))
+        self.assertEqual(events[migration_index - 1], ("progress", sync.PHASE_MIGRATION))
+
+    def test_clean_sync_does_not_emit_migration_label(self):
+        events, _result = self._run_with_events(FakeCollection())
+        labels = [label for kind, label in events if kind == "progress"]
+        self.assertNotIn(sync.PHASE_MIGRATION, labels)
+
+    def test_migration_label_precedes_notes_label(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events, _result = self._run_with_events(col)
+        labels = [label for kind, label in events if kind == "progress"]
+        self.assertLess(labels.index(sync.PHASE_MIGRATION), labels.index(sync.PHASE_NOTES))
+
+    def test_blocked_deck_is_reported_in_sync_result(self):
+        col = FakeCollection()
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.types[child_id] = 1
+
+        _events, result = self._run_with_events(col)
+
+        self.assertTrue(any(
+            failure["deck"] == old_parent and "filtered descendant" in failure["error"]
+            for failure in result["failures"]
+        ))
+
+
+class DeckMigrationTests(unittest.TestCase):
+    def _model(self, col):
+        model = col.models.new("genau.academy")
+        for name in sync.FIELD_NAMES:
+            col.models.add_field(model, col.models.new_field(name))
+        template = col.models.new_template("card")
+        template["qfmt"] = "front"
+        template["afmt"] = "back"
+        col.models.add_template(model, template)
+        col.models.add_dict(model)
+        return model
+
+    def _add_note(self, col, model, deck_id, tag, word):
+        note = col.new_note(model)
+        note.tags = [tag]
+        note.guid = sync.note_guid(word)
+        note["Word"] = word
+        note["Translation"] = "translation"
+        col.add_note(note, deck_id)
+        return note
+
+    def test_rename_uses_deck_id_and_preserves_cards(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        new_name = "genau.academy::German"
+        old_id = col.decks.id(old_name)
+        note = self._add_note(col, model, old_id, "ga_w1", "der Arzt")
+        card_ids = [card.id for card in note.cards()]
+
+        sync.migrate_decks(col)
+
+        self.assertEqual(col.decks.rename_calls, [(old_id, new_name)])
+        self.assertNotIn(old_name, col.decks.names)
+        self.assertIn(new_name, col.decks.names)
+        self.assertEqual([card.did for card in note.cards()], [old_id])
+        self.assertEqual([card.id for card in note.cards()], card_ids)
+        self.assertEqual(len(col.notes), 1)
+
+    def test_existing_target_merges_cards_without_duplicate(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        new_name = "genau.academy::German"
+        old_id = col.decks.id(old_name)
+        target_id = col.decks.id(new_name)
+        old_note = self._add_note(col, model, old_id, "ga_old", "der Alte")
+        target_note = self._add_note(col, model, target_id, "ga_target", "der Ziel")
+
+        sync.migrate_decks(col)
+
+        self.assertNotIn(old_name, col.decks.names)
+        self.assertIn(new_name, col.decks.names)
+        self.assertEqual(len(col.notes), 2)
+        self.assertEqual({card.did for card in old_note.cards()}, {target_id})
+        self.assertEqual({card.did for card in target_note.cards()}, {target_id})
+        self.assertEqual(len({card.id for note in col.notes for card in note.cards()}), 2)
+        self.assertIn([old_id], col.decks.remove_calls)
+
+    def test_nested_decks_are_migrated_without_orphaning(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Legacy"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        parent_note = self._add_note(col, model, parent_id, "ga_parent", "der Parent")
+        child_note = self._add_note(col, model, child_id, "ga_child", "der Child")
+
+        sync.migrate_decks(col)
+
+        self.assertNotIn(old_parent, col.decks.names)
+        self.assertNotIn(old_child, col.decks.names)
+        self.assertIn("genau.academy::German", col.decks.names)
+        self.assertIn("genau.academy::German::Legacy", col.decks.names)
+        self.assertEqual(len(col.notes), 2)
+        self.assertEqual({card.did for card in parent_note.cards()}, {parent_id})
+        self.assertEqual({card.did for card in child_note.cards()}, {child_id})
+
+    def test_unrelated_deck_is_untouched(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_id = col.decks.id("Language Skill Up::German")
+        unrelated_id = col.decks.id("Other::Deck")
+        self._add_note(col, model, old_id, "ga_old", "der Alte")
+        unrelated_note = self._add_note(col, model, unrelated_id, "ga_other", "der Andere")
+
+        sync.migrate_decks(col)
+
+        self.assertIn("Other::Deck", col.decks.names)
+        self.assertEqual({card.did for card in unrelated_note.cards()}, {unrelated_id})
+        self.assertEqual(col.decks.rename_calls, [(old_id, "genau.academy::German")])
+
+    def test_nested_target_collision_merges_deepest_first(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Legacy"
+        new_parent = "genau.academy::German"
+        new_child = new_parent + "::Legacy"
+        old_parent_id = col.decks.id(old_parent)
+        old_child_id = col.decks.id(old_child)
+        target_parent_id = col.decks.id(new_parent)
+        target_child_id = col.decks.id(new_child)
+        old_parent_note = self._add_note(col, model, old_parent_id, "ga_op", "der OP")
+        old_child_note = self._add_note(col, model, old_child_id, "ga_oc", "der OC")
+        self._add_note(col, model, target_parent_id, "ga_tp", "der TP")
+        self._add_note(col, model, target_child_id, "ga_tc", "der TC")
+
+        sync.migrate_decks(col)
+
+        self.assertNotIn(old_parent, col.decks.names)
+        self.assertNotIn(old_child, col.decks.names)
+        self.assertEqual({card.did for card in old_parent_note.cards()}, {target_parent_id})
+        self.assertEqual({card.did for card in old_child_note.cards()}, {target_child_id})
+        self.assertEqual(len(col.notes), 4)
+        self.assertEqual(col.decks.remove_calls, [[old_child_id], [old_parent_id]])
+
+    def test_parent_rename_preserves_filtered_child(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        old_normal_child = old_parent + "::Normal"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        normal_child_id = col.decks.id(old_normal_child)
+        col.decks.types[child_id] = 1
+        self._add_note(col, model, parent_id, "ga_parent", "der Parent")
+        self._add_note(col, model, child_id, "ga_child", "der Child")
+        self._add_note(col, model, normal_child_id, "ga_normal", "der Normal")
+
+        unsupported = sync.migrate_decks(col)
+
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn(old_normal_child, col.decks.names)
+        self.assertEqual(len(unsupported), 1)
+        self.assertEqual(unsupported[0]["deck"], old_parent)
+        self.assertIn("filtered descendant", unsupported[0]["error"])
+        self.assertEqual(col.decks.rename_calls, [])
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_filtered_deck_is_left_untouched_and_reported(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_name = "Language Skill Up::Filtered"
+        old_id = col.decks.id(old_name)
+        col.decks.types[old_id] = 1
+        note = self._add_note(col, model, old_id, "ga_filtered", "der Filter")
+
+        unsupported = sync.migrate_decks(col)
+
+        self.assertEqual(unsupported, [{"deck": old_name, "error": "Filtered deck migration is not supported"}])
+        self.assertIn(old_name, col.decks.names)
+        self.assertEqual({card.did for card in note.cards()}, {old_id})
+        self.assertEqual(col.decks.rename_calls, [])
+        self.assertEqual(col.decks.remove_calls, [])
+
+
+class DeckFallbackTests(unittest.TestCase):
+    def _model(self, col):
+        model = col.models.new("genau.academy")
+        for name in sync.FIELD_NAMES:
+            col.models.add_field(model, col.models.new_field(name))
+        template = col.models.new_template("card")
+        template["qfmt"] = "front"
+        template["afmt"] = "back"
+        col.models.add_template(model, template)
+        col.models.add_dict(model)
+        return model
+
+    def _add_note(self, col, model, deck_id, tag, word):
+        note = col.new_note(model)
+        note.tags = [tag]
+        note.guid = sync.note_guid(word)
+        note["Word"] = word
+        note["Translation"] = "translation"
+        col.add_note(note, deck_id)
+        return note
+
+    def test_rename_failure_without_target_does_not_remove_deck(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Legacy"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        unrelated_id = col.decks.id("Other::Deck")
+        self._add_note(col, model, parent_id, "ga_parent", "der Parent")
+        self._add_note(col, model, child_id, "ga_child", "der Child")
+        self._add_note(col, model, unrelated_id, "ga_other", "der Andere")
+
+        with mock.patch.object(col.decks, "rename", side_effect=RuntimeError("rename failed")):
+            with self.assertRaises(RuntimeError):
+                sync.migrate_decks(col)
+
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn("Other::Deck", col.decks.names)
+        self.assertEqual(len(col.notes), 3)
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_merge_api_error_does_not_remove_deck(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        target_name = "genau.academy::German"
+        old_id = col.decks.id(old_name)
+        col.decks.id(target_name)
+        self._add_note(col, model, old_id, "ga_old", "der Alte")
+
+        with mock.patch.object(col, "set_deck", side_effect=TypeError("bad API signature")):
+            with self.assertRaises(TypeError):
+                sync.migrate_decks(col)
+
+        self.assertIn(old_name, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_fallback_preserves_target_and_unrelated_decks(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        target_name = "genau.academy::German"
+        old_id = col.decks.id(old_name)
+        target_id = col.decks.id(target_name)
+        unrelated_id = col.decks.id("Other::Deck")
+        self._add_note(col, model, old_id, "ga_old", "der Alte")
+        target_note = self._add_note(col, model, target_id, "ga_target", "der Ziel")
+        unrelated_note = self._add_note(col, model, unrelated_id, "ga_other", "der Andere")
+
+        with mock.patch.object(col, "set_deck", side_effect=RuntimeError("merge failed")):
+            sync.migrate_decks(col)
+
+        self.assertNotIn(old_name, col.decks.names)
+        self.assertIn(target_name, col.decks.names)
+        self.assertIn("Other::Deck", col.decks.names)
+        self.assertEqual({note.id for note in col.notes}, {target_note.id, unrelated_note.id})
+        self.assertEqual(col.decks.remove_calls, [[old_id]])
+
+    def test_fallback_preserves_filtered_descendant(self):
+        col = FakeCollection()
+        model = self._model(col)
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        target_name = "genau.academy::German"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.types[child_id] = 1
+        col.decks.id(target_name)
+        self._add_note(col, model, parent_id, "ga_parent", "der Parent")
+        self._add_note(col, model, child_id, "ga_child", "der Child")
+
+        with mock.patch.object(col, "set_deck", side_effect=RuntimeError("merge failed")) as set_deck:
+            unsupported = sync.migrate_decks(col)
+
+        set_deck.assert_not_called()
+        self.assertEqual(len(unsupported), 1)
+        self.assertEqual(unsupported[0]["deck"], old_parent)
+        self.assertIn("filtered descendant", unsupported[0]["error"])
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn(target_name, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_unrelated_migration_error_does_not_remove_deck(self):
+        col = FakeCollection()
+        self._model(col)
+        old_name = "Language Skill Up::German"
+        col.decks.id(old_name)
+
+        with mock.patch.object(sync, "migrate_notetype", side_effect=RuntimeError("notetype failed")):
+            with self.assertRaises(RuntimeError):
+                sync.migrate_collection(col)
+
+        self.assertIn(old_name, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_stale_old_id_does_not_remove_deck(self):
+        col = FakeCollection()
+        self._model(col)
+        old_name = "Language Skill Up::German"
+        old_id = col.decks.id(old_name)
+
+        def stale_rename(deck_or_id, new_name):
+            deck_id = col.decks._resolve_id(deck_or_id)
+            current_name = next(name for name, did in col.decks.names.items() if did == deck_id)
+            col.decks.names["Renamed::Deck"] = col.decks.names.pop(current_name)
+            raise RuntimeError("stale rename")
+
+        with mock.patch.object(col.decks, "rename", side_effect=stale_rename):
+            with self.assertRaises(RuntimeError):
+                sync.migrate_decks(col)
+
+        self.assertIn("Renamed::Deck", col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
 
 
 class SyncAllTests(unittest.TestCase):
@@ -2615,6 +3264,57 @@ class ApplyArchiveSignalTests(unittest.TestCase):
                 self.assertTrue(card.suspended)
             self.assertIn("ga_arch_suspended", note.tags)
 
+    def test_archived_note_with_multiple_cards_counts_once(self):
+        col = self._make_col_with_notes(["w1"])
+        note = col.notes[0]
+        first_card = note.cards()[0]
+        note._cards.append(FakeCard(col._next_id, first_card.did, ord=1))
+        col._next_id += 1
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+
+        result = sync.apply_archive_signal(col, payload)
+
+        self.assertEqual(len(note.cards()), 2)
+        self.assertEqual(result["archived_notes"], 1)
+        self.assertTrue(all(card.suspended for card in note.cards()))
+
+    def test_multiple_archived_notes_count_unique_notes(self):
+        col = self._make_col_with_notes(["w1", "w2"])
+        payload = {
+            "sets": [],
+            "words": [
+                {"id": "w1", "setId": None, "archivedAt": 1234},
+                {"id": "w2", "setId": None, "archivedAt": 1234},
+            ],
+            "tombstones": [],
+            "total": 2,
+        }
+
+        result = sync.apply_archive_signal(col, payload)
+
+        self.assertEqual(result["archived_notes"], 2)
+
+    def test_duplicate_archive_entries_count_note_once(self):
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [
+                {"id": "w1", "setId": None, "archivedAt": 1234},
+                {"id": "w1", "setId": None, "archivedAt": 1234},
+            ],
+            "tombstones": [],
+            "total": 2,
+        }
+
+        result = sync.apply_archive_signal(col, payload)
+
+        self.assertEqual(result["archived_notes"], 1)
+
     def test_manual_unsuspend_resuspended_on_next_archive_processing(self):
         """AC9: user manually unsuspends a card, but the next archive
         processing re-suspends it (the add-on enforces archive state)."""
@@ -2752,7 +3452,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         result = sync.sync_all(col, "https://app.example.com", "t", opener=opener)
         self.assertEqual(result["failures"], [])
         self.assertIn("archive", result)
-        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0})
         # existing behavior: notes were created
         self.assertEqual(len(col.notes), 2)
 
@@ -2779,6 +3479,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         self.assertEqual(result["archive"]["suspended"], 1)
         self.assertEqual(result["archive"]["deleted"], 0)
         self.assertEqual(result["archive"]["unsuspended"], 0)
+        self.assertEqual(result["archive"]["archived_notes"], 1)
         # g1's cards are suspended
         g1_note = next(n for n in col.notes if "ga_g1" in n.tags)
         for card in g1_note.cards():
@@ -2805,6 +3506,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         result = sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
         self.assertEqual(result["archive"]["deleted"], 1)
         self.assertEqual(result["archive"]["suspended"], 0)
+        self.assertEqual(result["archive"]["archived_notes"], 0)
         self.assertEqual(len(col.notes), 1)  # g1 deleted, g2 remains
 
     def test_restored_entry_unsuspended(self):
@@ -2849,7 +3551,7 @@ class SyncAllArchiveTests(unittest.TestCase):
         # The archive failure should be logged
         self.assertTrue(any(f["deck"] == "Archive" for f in result["failures"]))
         # archive counts are all zero
-        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0})
 
     def test_ac1a_fields_not_updated_while_archived(self):
         """AC1a: re-sync while entry remains archived; note fields are
@@ -3003,6 +3705,31 @@ class ResultMessageArchiveTests(unittest.TestCase):
         msg = sync.result_message(result)
         self.assertIn("Archive:", msg)
         self.assertIn("1 deleted", msg)
+
+    def test_zero_archived_notes_omits_label(self):
+        result = self._make_result({
+            "suspended": 0, "unsuspended": 0, "deleted": 0,
+            "skipped": 0, "archived_notes": 0,
+        })
+        msg = sync.result_message(result)
+        self.assertNotIn("notes archived", msg)
+
+    def test_old_result_without_archived_notes_is_compatible(self):
+        result = self._make_result({"suspended": 1, "unsuspended": 0, "deleted": 0, "skipped": 0})
+        msg = sync.result_message(result)
+        self.assertIn("1 suspended", msg)
+        self.assertNotIn("notes archived", msg)
+
+    def test_existing_archive_labels_remain(self):
+        result = self._make_result({
+            "suspended": 3, "unsuspended": 2, "deleted": 1,
+            "skipped": 0, "archived_notes": 4,
+        })
+        msg = sync.result_message(result)
+        self.assertIn("3 suspended", msg)
+        self.assertIn("2 unsuspended", msg)
+        self.assertIn("1 deleted", msg)
+        self.assertIn("4 notes archived", msg)
 
     def test_multiple_counts_all_shown(self):
         result = self._make_result({"suspended": 3, "unsuspended": 2, "deleted": 1, "skipped": 0})

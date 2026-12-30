@@ -33,6 +33,7 @@ import base64
 import hashlib
 import html
 import json
+import os
 import re
 import urllib.error
 import urllib.parse
@@ -315,8 +316,26 @@ def result_message(result, speed=None):
     else:
         decks = [result]
         failures = []
+    # anki-archive-sync (ADR-3): show archive counts only when non-zero.
+    # Use .get() for archived_notes so older result objects remain compatible.
+    archive = result.get("archive") or {}
+    archive_parts = []
+    if archive.get("suspended"):
+        archive_parts.append("%d suspended" % archive["suspended"])
+    if archive.get("unsuspended"):
+        archive_parts.append("%d unsuspended" % archive["unsuspended"])
+    if archive.get("deleted"):
+        archive_parts.append("%d deleted" % archive["deleted"])
+    if archive.get("archived_notes"):
+        archive_parts.append("%d notes archived" % archive["archived_notes"])
+    archive_note = ""
+    if archive_parts:
+        archive_note = "<b>Archive:</b> " + ", ".join(archive_parts)
     if not failures and all(d["total"] == 0 for d in decks):
-        return "Nothing to sync — your glossary is empty.<br><br>" + RESTART_NOTE
+        empty_message = "Nothing to sync — your glossary is empty.<br><br>"
+        if archive_note:
+            empty_message += archive_note + "<br><br>"
+        return empty_message + RESTART_NOTE
 
     items = []
     for d in decks:
@@ -336,18 +355,6 @@ def result_message(result, speed=None):
     # missing audio — the reassuring half of "audio may still be generating".
     if sum(int(d.get("skipped_audio") or 0) for d in decks):
         footer += "<br><br>Some audio is still missing — re-run the sync any time; it only fetches what is missing."
-    # anki-archive-sync (ADR-3): show archive counts only when non-zero.
-    archive = result.get("archive") or {}
-    archive_parts = []
-    if archive.get("suspended"):
-        archive_parts.append("%d suspended" % archive["suspended"])
-    if archive.get("unsuspended"):
-        archive_parts.append("%d unsuspended" % archive["unsuspended"])
-    if archive.get("deleted"):
-        archive_parts.append("%d deleted" % archive["deleted"])
-    archive_note = ""
-    if archive_parts:
-        archive_note = "<b>Archive:</b> " + ", ".join(archive_parts)
     if len(decks) == 1 and not failures:
         # Single deck: header carries the deck name, body is just the counts.
         d = decks[0]
@@ -942,25 +949,26 @@ def apply_archive_signal(col, archived_payload):
     - sets array: informational only (server cascades to words)
 
     All entry ids are validated with sanitize_entry_id() before use.
-    Returns {"suspended": n, "deleted": n, "skipped": n}.
+    Returns {"suspended": n, "deleted": n, "skipped": n,
+    "archived_notes": n}, where archived_notes counts unique notes.
     """
-    result = {"suspended": 0, "deleted": 0, "skipped": 0}
+    result = {"suspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0}
+    archived_note_ids = set()
     payload = archived_payload or {}
 
     def _suspend_by_entry_id(entry_id):
-        """Find notes by ga_<id> or lls_<id> tag, suspend cards, add
-        tracking tag. Returns True if a note was found, False otherwise."""
+        """Suspend the matching note and return its id set, or an empty set."""
         tag = "ga_%s" % entry_id
         old_tag = "lls_%s" % entry_id
         note_ids = col.find_notes("tag:%s" % tag) or col.find_notes("tag:%s" % old_tag)
         if not note_ids:
-            return False
+            return set()
         note = col.get_note(note_ids[0])
         suspend_note_cards(col, note)
         if ARCHIVE_SUSPEND_TAG not in note.tags:
             note.tags = note.tags + [ARCHIVE_SUSPEND_TAG]
             col.update_note(note)
-        return True
+        return {note_ids[0]}
 
     # words: suspend cards + tracking tag
     for entry in payload.get("words") or []:
@@ -973,8 +981,10 @@ def apply_archive_signal(col, archived_payload):
         except SyncError:
             result["skipped"] += 1
             continue
-        if _suspend_by_entry_id(entry_id):
+        suspended_ids = _suspend_by_entry_id(entry_id)
+        if suspended_ids:
             result["suspended"] += 1
+            archived_note_ids.update(suspended_ids)
         else:
             result["skipped"] += 1
 
@@ -997,13 +1007,16 @@ def apply_archive_signal(col, archived_payload):
             else:
                 result["skipped"] += 1
         elif scope and scope.startswith("set:"):
-            if _suspend_by_entry_id(entry_id):
+            suspended_ids = _suspend_by_entry_id(entry_id)
+            if suspended_ids:
                 result["suspended"] += 1
+                archived_note_ids.update(suspended_ids)
             else:
                 result["skipped"] += 1
         else:
             result["skipped"] += 1
 
+    result["archived_notes"] = len(archived_note_ids)
     return result
 
 
@@ -1355,6 +1368,7 @@ class ProgressTracker:
 # only, like every add-on string). They carry no server-provided text.
 PHASE_NOTES = "Writing notes…"
 PHASE_AUDIO = "Generating audio…"
+PHASE_MIGRATION = "Migration in progress…"
 
 
 def _phase(on_progress, label):
@@ -1420,6 +1434,51 @@ def _retry_once(fn):
         return None, e
 
 
+LEGACY_MODEL_NAME = "LL Language Stories"
+LEGACY_DECK_PREFIX = "Language Skill Up::"
+NEW_DECK_PREFIX = "genau.academy::"
+
+
+def _legacy_media_filenames(col):
+    """Return sorted legacy audio filenames directly in Anki's media dir.
+
+    This is deliberately read-only and uses the public ``media.dir()`` API,
+    which is available on Anki 2.1.50 (unlike ``media.files()``).
+    """
+    media_dir = col.media.dir()
+    return sorted(
+        filename
+        for filename in os.listdir(media_dir)
+        if filename.startswith("lls_")
+        and filename.endswith(".mp3")
+        and os.path.isfile(os.path.join(media_dir, filename))
+    )
+
+
+def _legacy_deck_name_id_pairs(col):
+    """Return ``(name, id)`` pairs for legacy decks using public APIs."""
+    return [
+        (name, deck_id)
+        for name, deck_id in col.decks.all_names_and_ids()
+        if name.startswith(LEGACY_DECK_PREFIX)
+    ]
+
+
+def has_legacy_data(col):
+    """Detect old-format data without changing the collection.
+
+    Detection is intentionally separate from migration so a clean sync does
+    not run destructive fallback logic or emit a migration progress label.
+    """
+    if col.models.by_name(LEGACY_MODEL_NAME) is not None:
+        return True
+    if _legacy_deck_name_id_pairs(col):
+        return True
+    if col.find_notes("tag:lls_*"):
+        return True
+    return bool(_legacy_media_filenames(col))
+
+
 def migrate_notetype(col):
     """Rename the notetype from 'LL Language Stories' to 'genau.academy'
     in place (same MODEL_ID). Idempotent. Existing notes keep their content
@@ -1429,89 +1488,238 @@ def migrate_notetype(col):
     model = col.models.by_name(old_name)
     if model and model["name"] != new_name:
         model["name"] = new_name
-        if hasattr(col.models, "save"):
-            col.models.save(model)
-        elif hasattr(col.models, "update"):
-            col.models.update(model)
+        save_model(col, model)
+
+
+def _cards_in_deck(col, deck_id):
+    """Return card ids currently in ``deck_id`` using public Anki APIs."""
+    return [
+        card_id
+        for card_id in col.find_cards("")
+        if col.get_card(card_id).current_deck_id() == deck_id
+    ]
+
+
+def _deck_depth(name):
+    return name.count("::")
+
+
+def _filtered_descendant_names(col, name):
+    """Return filtered descendants that a parent rename/removal must protect."""
+    prefix = name + "::"
+    return [
+        child_name
+        for child_name, _deck_id in col.decks.all_names_and_ids()
+        if child_name.startswith(prefix)
+        and (col.decks.by_name(child_name) or {}).get("type", 0) != 0
+    ]
+
+
+def _merge_deck_into_target(col, old_name, old_id, target_id):
+    """Move a legacy deck's cards and remove only its empty old deck."""
+    card_ids = _cards_in_deck(col, old_id)
+    if card_ids:
+        col.set_deck(card_ids=card_ids, deck_id=target_id)
+    if _cards_in_deck(col, old_id):
+        raise SyncError("Could not move every card out of legacy deck %s" % old_name)
+    child_prefix = old_name + "::"
+    if any(
+        name.startswith(child_prefix)
+        for name, _deck_id in col.decks.all_names_and_ids()
+    ):
+        raise SyncError("Legacy deck %s still has child decks" % old_name)
+    # The source is empty and has no children: this is merge cleanup, not the
+    # destructive fallback for a failed rename/merge.
+    col.decks.remove([old_id])
+    if col.decks.by_name(old_name) is not None:
+        raise SyncError("Legacy deck %s remains after merge cleanup" % old_name)
+
+
+def _fallback_failed_decks(col, failed_pairs):
+    """Remove failed legacy decks after revalidating their current identity.
+
+    Returns True when at least one deck was removed. Stale ids and decks that
+    became filtered are skipped rather than guessed at.
+    """
+    removed = False
+    for _name, deck_id in sorted(
+        failed_pairs, key=lambda pair: _deck_depth(pair[0]), reverse=True
+    ):
+        current_name = next(
+            (
+                name
+                for name, current_id in _legacy_deck_name_id_pairs(col)
+                if current_id == deck_id
+            ),
+            None,
+        )
+        if current_name is None:
+            continue
+        deck = col.decks.by_name(current_name)
+        if deck is not None and deck.get("type", 0) != 0:
+            continue
+        if _filtered_descendant_names(col, current_name):
+            # Removing the parent would also remove this protected deck.
+            continue
+        try:
+            # This is the owner-approved destructive fallback. Revalidation
+            # above is intentionally immediate and uses only public APIs.
+            col.decks.remove([deck_id])
+            if col.decks.by_name(current_name) is not None:
+                continue
+        except Exception:
+            continue
+        removed = True
+    return removed
 
 
 def migrate_decks(col):
-    """Rename decks from 'Language Skill Up::' prefix to 'genau.academy::'.
-    Idempotent. Uses Anki's deck rename API which preserves hierarchical
-    structure."""
-    old_prefix = "Language Skill Up::"
-    new_prefix = "genau.academy::"
-    # Handle both real Anki (names() method) and fake collection (names dict)
-    if hasattr(col.decks, "names") and callable(col.decks.names):
-        deck_names = col.decks.names()
-    elif hasattr(col.decks, "names"):
-        deck_names = list(col.decks.names.keys()) if isinstance(col.decks.names, dict) else list(col.decks.names)
-    else:
-        deck_names = []
-    for deck_name in deck_names:
-        if deck_name.startswith(old_prefix):
-            new_name = new_prefix + deck_name[len(old_prefix):]
-            if hasattr(col.decks, "rename"):
-                col.decks.rename(deck_name, new_name)
-            elif isinstance(col.decks.names, dict):
-                # Fake collection: update the dict directly
-                if deck_name in col.decks.names:
-                    col.decks.names[new_name] = col.decks.names.pop(deck_name)
+    """Migrate legacy deck names without deleting target or unrelated decks.
+
+    Renames are attempted shallowest-first so Anki can update descendants.
+    Target collisions are merged deepest-first, with a fresh enumeration after
+    every mutation. Filtered or blocked decks are returned as structured
+    migration issues and left alone.
+    """
+    issues = []
+    while True:
+        pairs = _legacy_deck_name_id_pairs(col)
+        if not pairs:
+            break
+        normal = []
+        for name, deck_id in pairs:
+            deck = col.decks.by_name(name)
+            if deck is not None and deck.get("type", 0) != 0:
+                issue = {"deck": name, "error": "Filtered deck migration is not supported"}
+                if issue not in issues:
+                    issues.append(issue)
+            else:
+                normal.append((name, deck_id))
+        # A parent rename would also rename filtered descendants. Block the
+        # outermost affected subtree and report the parent accurately.
+        blocked_roots = []
+        for name, _deck_id in sorted(normal, key=lambda pair: _deck_depth(pair[0])):
+            if any(name.startswith(root + "::") for root in blocked_roots):
+                continue
+            filtered_children = _filtered_descendant_names(col, name)
+            if filtered_children:
+                blocked_roots.append(name)
+                issue = {
+                    "deck": name,
+                    "error": "Migration blocked by filtered descendant decks: %s" % ", ".join(filtered_children),
+                }
+                if issue not in issues:
+                    issues.append(issue)
+        if blocked_roots:
+            # The parent issue names the filtered descendants; avoid duplicate
+            # child issues and keep every normal descendant in place too.
+            issues = [
+                issue for issue in issues
+                if not any(issue["deck"].startswith(root + "::") for root in blocked_roots)
+            ]
+            normal = [
+                pair for pair in normal
+                if not any(
+                    pair[0] == root or pair[0].startswith(root + "::")
+                    for root in blocked_roots
+                )
+            ]
+        if not normal:
+            break
+
+        rename_errors = []
+        failed_merges = []
+        renamed = False
+        for name, deck_id in sorted(normal, key=lambda pair: _deck_depth(pair[0])):
+            new_name = NEW_DECK_PREFIX + name[len(LEGACY_DECK_PREFIX):]
+            if col.decks.id_for_name(new_name) is not None:
+                continue
+            try:
+                col.decks.rename(deck_id, new_name)
+            except Exception as exc:
+                # A parent rename can collide with a child target. Try the
+                # deepest collisions below before surfacing this error.
+                rename_errors.append((name, deck_id, exc))
+                continue
+            renamed = True
+            break
+        if renamed:
+            continue
+
+        merged = False
+        for name, deck_id in sorted(
+            normal, key=lambda pair: _deck_depth(pair[0]), reverse=True
+        ):
+            new_name = NEW_DECK_PREFIX + name[len(LEGACY_DECK_PREFIX):]
+            target_id = col.decks.id_for_name(new_name)
+            if target_id is None:
+                continue
+            try:
+                _merge_deck_into_target(col, name, deck_id, target_id)
+            except (SyncError, RuntimeError) as exc:
+                # Only an attempted target-collision merge can authorize the
+                # destructive fallback. API/programming errors surface instead.
+                failed_merges.append((name, deck_id, exc))
+                continue
+            merged = True
+            break
+        if merged:
+            continue
+        if failed_merges:
+            failed_pairs = [(name, deck_id) for name, deck_id, _exc in failed_merges]
+            if _fallback_failed_decks(col, failed_pairs):
+                # Re-enumerate: a parent fallback can remove descendant decks.
+                continue
+            # A stale id, a filtered deck, or a failed removal is surfaced;
+            # never guess and delete something else.
+            raise failed_merges[0][2]
+        if rename_errors:
+            # A rename without an attempted merge is not a deletion signal.
+            raise rename_errors[0][2]
+        # No safe operation remains; filtered decks were already returned.
+        break
+    return issues
 
 
 def migrate_notes_and_media(col):
-    """Migrate notes from old format (lls_ tags, lls_*.mp3 media) to new format
-    (ga_ tags, ga_*.mp3 media). Idempotent.
+    """Migrate legacy note tags, Audio references, and media files.
 
-    Strategy: find notes by old tag, update their tags and Audio field.
-    Rename media files (read, write new, keep old per 'nothing is ever deleted').
-    GUID migration happens during sync when the full payload is available."""
-    # Find all notes with old tags
-    old_tag_notes = col.find_notes("tag:lls_*")
-    for nid in old_tag_notes:
+    Media migration uses only the Anki 2.1.50 public surface: ``media.dir()``
+    for stdlib reads and ``media.write_data()`` for the destination. Old files
+    are retained, and an existing destination is never overwritten.
+    """
+    for nid in col.find_notes("tag:lls_*"):
         note = col.get_note(nid)
-        # Extract entry id from tag and replace lls_ with ga_
         new_tags = []
-        for t in note.tags:
-            if t.startswith("lls_"):
-                new_tags.append("ga_" + t[4:])
+        for tag in note.tags:
+            if tag.startswith("lls_"):
+                new_tags.append("ga_" + tag[4:])
             else:
-                new_tags.append(t)
+                new_tags.append(tag)
         note.tags = new_tags
-        
-        # Update Audio field if it references old media
-        if "Audio" in note and note["Audio"]:
-            note["Audio"] = note["Audio"].replace("lls_", "ga_")
-        
+        if "Audio" in note.keys() and note["Audio"]:
+            note["Audio"] = re.sub(r"(?i)(\[sound:)lls_", r"\1ga_", note["Audio"])
         col.update_note(note)
-    
-    # Rename media files
-    try:
-        if hasattr(col.media, "files"):
-            media_files = col.media.files() if callable(col.media.files) else list(col.media.files.keys()) if isinstance(col.media.files, dict) else list(col.media.files)
-        else:
-            media_files = []
-    except AttributeError:
-        media_files = []
-    for filename in media_files:
-        if filename.startswith("lls_") and filename.endswith(".mp3"):
-            new_filename = "ga_" + filename[4:]
-            try:
-                if hasattr(col.media, "read_data"):
-                    data = col.media.read_data(filename)
-                    col.media.write_data(new_filename, data)
-                elif isinstance(col.media.files, dict) and filename in col.media.files:
-                    col.media.files[new_filename] = col.media.files[filename]
-                # Note: we don't delete the old file per "nothing is ever deleted" rule
-            except Exception:
-                pass  # skip files that can't be read
+
+    media_dir = col.media.dir()
+    for filename in _legacy_media_filenames(col):
+        new_filename = "ga_" + filename[4:]
+        if col.media.have(new_filename) or os.path.exists(os.path.join(media_dir, new_filename)):
+            # Check both the media DB and disk: write_data() may otherwise
+            # create a _2 duplicate for an untracked but existing file.
+            continue
+        with open(os.path.join(media_dir, filename), "rb") as f:
+            data = f.read()
+        col.media.write_data(new_filename, data)
+        # The old file is deliberately retained per the never-delete rule.
 
 
 def migrate_collection(col):
-    """Run all migrations. Idempotent — safe to call on every sync."""
+    """Run all migrations and return structured migration issues."""
     migrate_notetype(col)
-    migrate_decks(col)
+    issues = migrate_decks(col)
     migrate_notes_and_media(col)
+    return issues
 
 
 def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None, addon_version=None, speed=None, force=False, regenerate_audio=False, deck_totals=None):
@@ -1543,9 +1751,6 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     sync.PHASE_AUDIO, cumulative across decks within a phase, plus a
     "Downloading <deck>…" line before each pull. Nothing is ever deleted.
     """
-    # Run migrations first (idempotent — safe on every sync)
-    migrate_collection(col)
-    
     decks = []
     failures = []
     pending = []
@@ -1555,6 +1760,13 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     def emit(done, total, label):
         if on_progress:
             on_progress(done, max(total, 1), label)
+
+    # Detect legacy data read-only before migration. The label is emitted only
+    # for legacy collections and remains in place until migration returns.
+    if has_legacy_data(col):
+        emit(0, max(notes_total, 1), PHASE_MIGRATION)
+    migration_issues = migrate_collection(col)
+    failures.extend(migration_issues or [])
 
     def notes_phase(label, set_id, pull):
         nonlocal notes_done, notes_total
@@ -1615,7 +1827,7 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     # entries, unsuspends restored ones, deletes notes for global
     # clear-all tombstones. A 404 (old server) or any SyncError skips
     # the archive phase without aborting the sync.
-    archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0}
+    archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0}
     try:
         archived_payload = pull_archived_all(
             server_url, token, timeout=timeout, opener=opener, addon_version=addon_version,
@@ -1626,6 +1838,7 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
             archive_result["suspended"] = applied["suspended"]
             archive_result["deleted"] = applied["deleted"]
             archive_result["skipped"] = applied["skipped"]
+            archive_result["archived_notes"] = applied.get("archived_notes", 0)
             archive_result["unsuspended"] = unsuspended
     except (TokenInvalidError, TokenExpiredError):
         raise  # token errors always propagate
