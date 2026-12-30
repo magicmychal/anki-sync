@@ -2574,6 +2574,70 @@ class ApplyArchiveSignalTests(unittest.TestCase):
             self.assertTrue(card.suspended)
         self.assertIn("ga_arch_suspended", note.tags)
 
+    def test_set_word_with_setId_suspends_matching_note(self):
+        """AC2: archived payload word with setId suspends the matching
+        set-word note. The setId is informational — lookup is by ga_<id>
+        tag regardless."""
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [{"id": "w1", "setId": "s1", "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 1)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_whole_set_archived_suspends_all_word_notes(self):
+        """AC3: archived payload for a whole set suspends all affected
+        word notes. The server cascades set archival to words, so all
+        word ids appear in the words array."""
+        col = self._make_col_with_notes(["w1", "w2", "w3"])
+        payload = {
+            "sets": [{"id": "s1", "archivedAt": 1234}],
+            "words": [
+                {"id": "w1", "setId": "s1", "archivedAt": 1234},
+                {"id": "w2", "setId": "s1", "archivedAt": 1234},
+                {"id": "w3", "setId": "s1", "archivedAt": 1234},
+            ],
+            "tombstones": [],
+            "total": 3,
+        }
+        result = sync.apply_archive_signal(col, payload)
+        self.assertEqual(result["suspended"], 3)
+        self.assertEqual(result["deleted"], 0)
+        for note in col.notes:
+            for card in note.cards():
+                self.assertTrue(card.suspended)
+            self.assertIn("ga_arch_suspended", note.tags)
+
+    def test_manual_unsuspend_resuspended_on_next_archive_processing(self):
+        """AC9: user manually unsuspends a card, but the next archive
+        processing re-suspends it (the add-on enforces archive state)."""
+        col = self._make_col_with_notes(["w1"])
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        # First pass: suspend
+        sync.apply_archive_signal(col, payload)
+        note = col.notes[0]
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+        # User manually unsuspends
+        for card in note.cards():
+            card.suspended = False
+        # Second pass: re-suspend (enforcing archive state)
+        sync.apply_archive_signal(col, payload)
+        for card in note.cards():
+            self.assertTrue(card.suspended)
+
 
 # anki-archive-sync (plan task 5): unsuspend_restored()
 class UnsuspendRestoredTests(unittest.TestCase):
@@ -2786,6 +2850,96 @@ class SyncAllArchiveTests(unittest.TestCase):
         self.assertTrue(any(f["deck"] == "Archive" for f in result["failures"]))
         # archive counts are all zero
         self.assertEqual(result["archive"], {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0})
+
+    def test_ac1a_fields_not_updated_while_archived(self):
+        """AC1a: re-sync while entry remains archived; note fields are
+        unchanged. The server filters archived entries from the glossary
+        pull, so the note is not in the pull payload and its fields are
+        not updated."""
+        # First sync: both entries active, nothing archived
+        routes1 = _standard_routes(archived={"sets": [], "words": [], "tombstones": [], "total": 0})
+        opener1, _ = _router(routes1)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener1)
+        self.assertEqual(len(col.notes), 2)
+        g1 = next(n for n in col.notes if "ga_g1" in n.tags)
+        original_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        original_word = original_fields["Word"]
+        original_translation = original_fields["Translation"]
+
+        # Second sync: g1 is archived on the server. The glossary pull
+        # filters g1 out (server-side), archived endpoint shows it.
+        # We simulate this by returning a glossary with only g2.
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        # Custom routes: glossary returns only g2 (g1 filtered server-side)
+        routes2 = [
+            ("/api/anki-sync/sets", _ok({"sets": []})),
+            ("/api/anki-sync/glossary", _ok(_page(GLOBAL_DECK, [_entry("g2", "das Brot", "bread")]))),
+            ("/api/anki-sync/archived", _ok(archived_payload)),
+        ]
+        opener2, _ = _router(routes2)
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+
+        # g1's cards are suspended
+        for card in g1.cards():
+            self.assertTrue(card.suspended)
+        # g1's fields are UNCHANGED (not in the pull payload)
+        current_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        self.assertEqual(current_fields["Word"], original_word)
+        self.assertEqual(current_fields["Translation"], original_translation)
+
+    def test_ac10_restore_unsuspend_then_field_updates_propagate(self):
+        """AC10: restore the entry, unsuspend it, then process an active
+        payload with updated fields and assert those updates propagate."""
+        # First sync: g1 active, fields A
+        routes1 = _standard_routes(archived={"sets": [], "words": [], "tombstones": [], "total": 0})
+        opener1, _ = _router(routes1)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener1)
+        g1 = next(n for n in col.notes if "ga_g1" in n.tags)
+        initial_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        self.assertEqual(initial_fields["Word"], "der Arzt")
+
+        # Second sync: g1 archived → cards suspended
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [],
+            "total": 1,
+        }
+        routes2 = _standard_routes(archived=archived_payload)
+        opener2, _ = _router(routes2)
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener2)
+        for card in g1.cards():
+            self.assertTrue(card.suspended)
+
+        # Third sync: g1 restored (archived endpoint empty), glossary
+        # returns g1 with UPDATED fields
+        routes3 = [
+            ("/api/anki-sync/sets", _ok({"sets": []})),
+            ("/api/anki-sync/glossary", _ok(_page(GLOBAL_DECK, [
+                _entry("g1", "der Hausarzt", "family doctor"),
+                _entry("g2", "das Brot", "bread"),
+            ]))),
+            ("/api/anki-sync/archived", _ok({"sets": [], "words": [], "tombstones": [], "total": 0})),
+        ]
+        opener3, _ = _router(routes3)
+        result = sync.sync_all(col, "https://app.example.com", "t", opener=opener3)
+
+        # g1 unsuspended (restored)
+        for card in g1.cards():
+            self.assertFalse(card.suspended)
+        self.assertNotIn("ga_arch_suspended", g1.tags)
+        # g1's fields UPDATED (entry is active again, in the pull payload)
+        updated_fields = dict(zip(sync.FIELD_NAMES, g1.fields))
+        self.assertEqual(updated_fields["Word"], "der Hausarzt")
+        self.assertEqual(updated_fields["Translation"], "family doctor")
+        self.assertEqual(result["archive"]["unsuspended"], 1)
 
 
 # anki-archive-sync (plan task 7): result_message() archive counts display
