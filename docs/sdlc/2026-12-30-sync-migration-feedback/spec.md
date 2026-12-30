@@ -1,6 +1,6 @@
 # Spec: Migration progress, deck fallback, and archived-note summary
 
-From: `intent.md` (2026-12-30, approved) · Status: draft
+From: `intent.md` (2026-12-30, approved) · Status: approved
 
 ## Acceptance criteria
 

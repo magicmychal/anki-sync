@@ -1,6 +1,6 @@
 # Research: sync migration feedback and safe collection migration
 
-Author: Michal Pawlicki · Date: 2026-12-30 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-30 · Status: approved
 
 ## Scope
 
