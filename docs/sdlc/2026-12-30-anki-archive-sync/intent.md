@@ -39,9 +39,13 @@ After this change, the Anki add-on syncs archive state from the server:
   corresponding Anki notes (by `ga_<id>` tag) — this is the **single
   explicit exception** to the "never delete from Anki" invariant, approved
   by the owner.
-- **Notes stay in sync while suspended**: archived notes continue to
-  receive field updates on re-sync (text, translation, sentence) even
-  while their cards are suspended.
+- **Archived notes are not field-updated while archived**: archived notes
+  remain in the collection with their cards suspended, but they do NOT
+  receive field updates (text, translation, sentence) on re-sync — the
+  server filters archived entries out of the normal glossary pull. Field
+  updates propagate only after the entry is restored to active on the
+  server (at which point the cards are unsuspended and the next normal
+  pull updates the fields).
 - **Backward compatibility**: against a server without the archived
   endpoint (HTTP 404), the add-on skips the archive phase silently and
   behaves exactly as before.
@@ -113,8 +117,7 @@ note deletion), add-on HTTP client (urllib, stdlib only).
 
 - **Sync ordering**: at what point in `sync_all()` does the archive
   signal get processed — before pulling the glossary, after writing
-  notes, or as a separate phase? Does suspension happen before or after
-  field updates for archived notes?
+  notes, or as a separate phase?
 - **Public API usage**: exact public Anki API calls for suspending cards
   (`col.sched.suspend_cards` vs `anki.scheduler.base.suspend_cards`),
   unsuspending, and deleting notes in Anki 2.1.50+ — which are stable

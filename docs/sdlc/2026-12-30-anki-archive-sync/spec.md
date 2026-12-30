@@ -1,6 +1,6 @@
 # Spec: Add-on consumption of server archive/restore signals
 
-From: `intent.md` (2026-12-30, approved) · Status: draft
+From: `intent.md` (2026-12-30, draft — re-approval pending) · Status: draft
 
 ## Acceptance criteria
 
@@ -10,7 +10,13 @@ with Pass/Fail and evidence.
 - AC1 — **Given** a global glossary word is archived on the server and its
   note exists in Anki (tagged `ga_<id>`), **When** the add-on syncs, **Then**
   the note's cards are suspended (leave review rotation) and the note
-  remains in the collection.
+  remains in the collection. The note's fields are NOT updated — archived
+  entries are filtered out of the normal glossary pull.
+- AC1a — **Given** a note's cards are suspended because its entry is
+  archived on the server, **When** the add-on re-syncs while the entry
+  remains archived, **Then** the note's fields (Word, Translation,
+  SentenceTarget, SentenceTrans, Audio) are NOT updated — the entry does
+  not appear in the normal pull payload.
 - AC2 — **Given** a set word is archived on the server, **When** the add-on
   syncs, **Then** the matching Anki cards (found by `ga_<id>` tag) are
   suspended, for both global and per-set sync flows.
@@ -42,8 +48,8 @@ with Pass/Fail and evidence.
 - AC10 — **Given** a word is re-added on the server (the server restores
   the archived row by `normalized_key`, preserving archived edits), **When**
   the add-on syncs, **Then** the entry disappears from the archived list,
-  the note's cards are unsuspended, and field updates propagate on the
-  next pull (the entry is active again).
+  the note's cards are unsuspended, and on subsequent normal pulls the
+  entry is active again so field updates propagate normally.
 - AC11 — **Given** any sync run that includes the archive phase, **When**
   the sync completes, **Then** all pre-existing behavior is preserved:
   note creation, field updates, audio writing, deck placement, guid dedup,
@@ -248,17 +254,6 @@ Mapped to exact existing files. Format: requirement → file(s).
 
 ## Flagged concerns
 
-- **"Archived notes stay in sync" vs. server filtering**: The intent
-  states "archived notes continue to receive field updates on re-sync
-  (text, translation, sentence) even while their cards are suspended."
-  However, the server's `GET /api/anki-sync/glossary` filters archived
-  entries out (`archived_at IS NULL`), so the add-on never receives
-  archived entries in the pull payload and cannot update their fields.
-  Field updates for an entry only propagate after it is restored (active
-  again). The spec's AC10 reflects this: updates propagate after restore.
-  The intent's wording should be clarified — either the server must
-  include archived entries in the pull (a server change), or the
-  requirement is simply "notes are not deleted while suspended."
 - **No "restored" signal from server**: The archived endpoint response
   contains only currently-archived entries and tombstones — no list of
   recently-restored entries. The add-on must track suspension state
