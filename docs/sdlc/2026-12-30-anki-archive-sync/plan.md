@@ -440,3 +440,47 @@ The ladder validate-change will run:
 2. `bash build.sh` — .ankiaddon package builds successfully
 3. Real-Anki smoke test: install the .ankiaddon in a throwaway Anki collection, run sync against a server with the archived endpoint, verify cards suspend/unsuspend/delete correctly
 4. AC1–AC14: each acceptance criterion verified individually
+
+## Done vs plan
+
+All 7 tasks implemented as planned on branch `anki-archive-sync`.
+
+| Task | Status | Commit |
+|------|--------|--------|
+| 1. Fake collection suspend/delete support | As planned | `cbe2bf2` |
+| 2. `pull_archived()` + `pull_archived_all()` | As planned | `b102192` |
+| 3. Collection operation helpers | As planned | `2f81c96` |
+| 4. `apply_archive_signal()` | As planned | `a289966` |
+| 5. `unsuspend_restored()` | As planned | `e050a0e` |
+| 6. `sync_all()` archive phase integration | **Diverged** (see below) | `afd3ef6` |
+| 7. `result_message()` archive counts | As planned | `3549815` |
+
+**Divergence in Task 6:** The test helper `_standard_routes()` in
+`tests/test_sync.py` was extended with an `archived` parameter (default:
+404). This was necessary because existing `sync_all` tests use a strict
+`_router` that raises `AssertionError` on unexpected URLs — adding the
+archive phase call would break all of them without a route for
+`/api/anki-sync/archived`. The divergence was recorded in plan.md in the
+same commit (`afd3ef6`).
+
+**Verification results:**
+- `python3 -m pytest tests -v`: **171 passed** (36 new tests across
+  FakeCollectionSuspendDeleteTests, PullArchivedTests,
+  CollectionHelperTests, ApplyArchiveSignalTests, UnsuspendRestoredTests,
+  SyncAllArchiveTests, ResultMessageArchiveTests)
+- `bash build.sh`: **succeeds** — .ankiaddon package built with all
+  expected files
+
+**Files modified:**
+- `sync.py` — new functions: `pull_archived()`, `pull_archived_all()`,
+  `suspend_note_cards()`, `unsuspend_note_cards()`, `delete_notes_by_tag()`,
+  `apply_archive_signal()`, `unsuspend_restored()`; constant
+  `ARCHIVE_SUSPEND_TAG`; `sync_all()` archive phase; `result_message()`
+  archive section
+- `tests/test_sync.py` — FakeCard `suspended` attr, FakeSched class,
+  FakeCollection `sched`/`remove_notes()`, `_standard_routes()` archived
+  param, 7 new test classes
+- `docs/sdlc/2026-12-30-anki-archive-sync/plan.md` — divergence note
+
+**Files NOT modified** (as planned): `dialog.py`, `config.json`,
+`manifest.json`, `build.sh`, `__init__.py`.
