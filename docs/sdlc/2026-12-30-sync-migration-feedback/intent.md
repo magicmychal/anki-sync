@@ -1,6 +1,6 @@
 # Intent: Explain migrations and report archive results during Anki sync
 
-Author: Michal Pawlicki · Date: 2026-12-30 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-30 · Status: approved
 
 ## Problem
 
