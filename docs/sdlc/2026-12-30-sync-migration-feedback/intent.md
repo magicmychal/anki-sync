@@ -17,10 +17,12 @@ deleted, but does not clearly tell the user how many notes were archived.
 ## Proposed outcome
 
 After this change, a user starting a sync sees explicit **migration in
-progress** feedback while collection migration runs. The old set is migrated
-to the expected new set without losing notes, cards, or media. The final
-summary clearly states how many notes were archived, in addition to the
-existing restore and deletion information.
+progress** feedback only when old-format data is detected. The old set is
+renamed or merged into the expected new set whenever possible, preserving
+notes, cards, and media. If renaming cannot be completed, the old set is
+removed only as the owner-approved fallback exception; the new set and
+unrelated data are preserved. The final summary clearly states the archived
+count, in addition to the existing restore and deletion information.
 
 ## Affected parts of the app
 
@@ -35,8 +37,9 @@ existing restore and deletion information.
 - Python stdlib and PyQt only; no new dependencies.
 - Guard all `aqt` and `anki` imports so modules remain testable outside Anki.
 - Nothing is deleted from Anki except the previously approved global
-  clear-all tombstone exception. Migration must preserve notes, cards, and
-  media.
+  clear-all tombstone exception and the owner-approved old-set fallback after
+  a failed rename. The fallback must not delete the new set or unrelated data;
+  rename-first migration must preserve notes, cards, and media.
 - HTTPS-only server access and bearer-token handling remain unchanged.
 - Note-shape parity with the app remains required.
 - Never bump `human_version` without an explicit release request.
@@ -45,20 +48,15 @@ existing restore and deletion information.
 
 - Server API changes and two-way synchronization.
 - New archive features or archive UI redesign.
-- Automatic deletion of old decks or other Anki data.
+- Deletion of new decks or unrelated Anki data.
 - A release/version bump.
 
 ## Open questions
 
-1. Should **Migration in progress** appear only when old-format data is
-   detected, or whenever migration checks run on every sync?
-2. For the old set, should it be renamed/merged into the new deck while
-   preserving all cards, or removed? Removal would require an explicit
-   exception to the never-delete invariant. How should a name collision with
-   an existing new deck be handled?
-3. Should **notes archived** mean unique notes (the current suspended-entry
-   count) or cards? Should the existing suspended, unsuspended, and deleted
-   labels remain alongside the new archived-note count?
+1. For the archived summary, should the count be **suspended cards** (the
+   owner's tentative preference) or **unique notes**? Should the existing
+   suspended, unsuspended, and deleted labels remain alongside the new
+   archived count?
 
 ## Source
 
