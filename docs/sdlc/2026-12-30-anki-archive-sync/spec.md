@@ -187,7 +187,6 @@ Mapped to exact existing files. Format: requirement → file(s).
   - Card suspension: `col.sched.suspend_cards(card_ids)` /
     `col.sched.unsuspend_cards(card_ids)` — on `SchedulerBase`,
     accessed via `col.sched`.
-  - Card suspension by note: `col.sched.suspend_notes(note_ids)`.
   - Note deletion: `col.remove_notes(note_ids)` — removes notes and
     their cards.
   - Note search: `col.find_notes("tag:ga_<id>")` (already used).
@@ -204,9 +203,8 @@ Mapped to exact existing files. Format: requirement → file(s).
   `manifest.json` — unchanged).
 - **Public APIs only**: no private/undocumented `anki` or `aqt` modules.
   The exact APIs are confirmed by ADR-1: `col.sched.suspend_cards(ids)`,
-  `col.sched.unsuspend_cards(ids)`, `col.sched.suspend_notes(ids)`,
-  `col.remove_notes(ids)`. These are snake_case APIs stable across
-  Anki 2.1.50 through current releases.
+  `col.sched.unsuspend_cards(ids)`, `col.remove_notes(ids)`. These are
+  snake_case APIs stable across Anki 2.1.50 through current releases.
 - **Threading model**: the archive phase runs inside the existing
   `sync_all()` background task (`mw.taskman.run_in_background` with
   `uses_collection=True`), same as the notes and audio phases. Collection
