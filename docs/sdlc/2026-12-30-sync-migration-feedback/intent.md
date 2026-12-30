@@ -51,12 +51,18 @@ count, in addition to the existing restore and deletion information.
 - Deletion of new decks or unrelated Anki data.
 - A release/version bump.
 
+## Decisions
+
+- Show **Migration in progress** only when old-format data is detected.
+- Rename or merge the old set into the new set whenever possible. If renaming
+  cannot be completed, remove the old set only as the owner-approved fallback
+  exception; never delete the new set or unrelated data.
+- Report the archived count as **unique notes**, while retaining the existing
+  suspended, unsuspended, and deleted labels.
+
 ## Open questions
 
-1. For the archived summary, should the count be **suspended cards** (the
-   owner's tentative preference) or **unique notes**? Should the existing
-   suspended, unsuspended, and deleted labels remain alongside the new
-   archived count?
+None.
 
 ## Source
 
