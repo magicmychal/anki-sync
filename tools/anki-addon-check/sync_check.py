@@ -382,6 +382,24 @@ def main() -> None:
         fail("fallback removed target or unrelated notes")
     print("case 10 ok: fallback removes only the failed legacy deck tree")
 
+    # --- case 11: legacy media is copied using the 2.1.50 public surface ---
+    tmp11 = tempfile.mkdtemp(prefix="anki-addon-check-")
+    col11 = Collection(os.path.join(tmp11, "collection.anki2"))
+    legacy11 = "lls_legacy.mp3"
+    destination11 = "ga_legacy.mp3"
+    media_dir11 = col11.media.dir()
+    with open(os.path.join(media_dir11, legacy11), "wb") as f:
+        f.write(b"legacy audio")
+    sync.migrate_notes_and_media(col11)
+    if not os.path.exists(os.path.join(media_dir11, legacy11)):
+        fail("media migration deleted the old file")
+    if not os.path.exists(os.path.join(media_dir11, destination11)):
+        fail("media migration did not create the ga_ copy")
+    with open(os.path.join(media_dir11, destination11), "rb") as f:
+        if f.read() != b"legacy audio":
+            fail("media migration changed the audio bytes")
+    print("case 11 ok: legacy media is copied without deleting the old file")
+
     print("ALL OK")
 
 

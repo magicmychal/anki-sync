@@ -140,6 +140,12 @@ class FakeNote:
     def __setitem__(self, field_name, value):
         self.fields[self.model["flds"].index(next(f for f in self.model["flds"] if f["name"] == field_name))] = value
 
+    def __getitem__(self, field_name):
+        return self.fields[self.model["flds"].index(next(f for f in self.model["flds"] if f["name"] == field_name))]
+
+    def __contains__(self, field_name):
+        return field_name in [field["name"] for field in self.model["flds"]]
+
     def cards(self):
         return list(self._cards)
 
@@ -479,6 +485,73 @@ class LegacyDetectionTests(unittest.TestCase):
         self.assertEqual(set(col.models.models), before_models)
         self.assertEqual([list(note.tags) for note in col.notes], before_tags)
         self.assertEqual(col.media.trashed, [])
+
+
+class MediaMigrationTests(unittest.TestCase):
+    def _collection_with_legacy_note(self):
+        col = FakeCollection()
+        model = col.models.new("genau.academy")
+        for name in sync.FIELD_NAMES:
+            col.models.add_field(model, col.models.new_field(name))
+        col.models.add_dict(model)
+        note = col.new_note(model)
+        note.tags = ["lls_w1"]
+        note["Audio"] = "[sound:lls_w1.mp3]"
+        col.add_note(note, 1)
+        return col
+
+    def test_legacy_media_is_copied_without_deleting_old(self):
+        col = self._collection_with_legacy_note()
+        col.media.files["lls_w1.mp3"] = b"old audio"
+        media_dir = col.media.dir()
+
+        sync.migrate_notes_and_media(col)
+
+        with open(os.path.join(media_dir, "lls_w1.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"old audio")
+        with open(os.path.join(media_dir, "ga_w1.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"old audio")
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"old audio")
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"old audio")
+        self.assertEqual(col.notes[0].tags, ["ga_w1"])
+        self.assertEqual(col.notes[0]["Audio"], "[sound:ga_w1.mp3]")
+
+    def test_existing_destination_is_not_overwritten(self):
+        col = self._collection_with_legacy_note()
+        col.media.files["lls_w1.mp3"] = b"old audio"
+        col.media.files["ga_w1.mp3"] = b"existing audio"
+        col.media.dir()
+
+        sync.migrate_notes_and_media(col)
+
+        self.assertEqual(col.media.files["ga_w1.mp3"], b"existing audio")
+        self.assertNotIn("ga_w1_2.mp3", col.media.files)
+        self.assertEqual(col.media.files["lls_w1.mp3"], b"old audio")
+        with open(os.path.join(col.media.dir(), "ga_w1.mp3"), "rb") as f:
+            self.assertEqual(f.read(), b"existing audio")
+
+    def test_media_migration_uses_public_2_1_50_surface(self):
+        col = self._collection_with_legacy_note()
+        delegate = col.media
+        delegate.files["lls_w1.mp3"] = b"old audio"
+        delegate.dir()
+
+        class PublicOnlyMedia:
+            def dir(self):
+                return delegate.dir()
+
+            def have(self, filename):
+                return delegate.have(filename)
+
+            def write_data(self, filename, data):
+                return delegate.write_data(filename, data)
+
+        # No files()/read_data() or files compatibility dict is exposed.
+        col.media = PublicOnlyMedia()
+        sync.migrate_notes_and_media(col)
+
+        self.assertEqual(delegate.files["ga_w1.mp3"], b"old audio")
+        self.assertEqual(delegate.files["lls_w1.mp3"], b"old audio")
 
 
 class SyncCoreTests(unittest.TestCase):

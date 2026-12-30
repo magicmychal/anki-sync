@@ -1622,51 +1622,36 @@ def migrate_decks(col):
 
 
 def migrate_notes_and_media(col):
-    """Migrate notes from old format (lls_ tags, lls_*.mp3 media) to new format
-    (ga_ tags, ga_*.mp3 media). Idempotent.
+    """Migrate legacy note tags, Audio references, and media files.
 
-    Strategy: find notes by old tag, update their tags and Audio field.
-    Rename media files (read, write new, keep old per 'nothing is ever deleted').
-    GUID migration happens during sync when the full payload is available."""
-    # Find all notes with old tags
-    old_tag_notes = col.find_notes("tag:lls_*")
-    for nid in old_tag_notes:
+    Media migration uses only the Anki 2.1.50 public surface: ``media.dir()``
+    for stdlib reads and ``media.write_data()`` for the destination. Old files
+    are retained, and an existing destination is never overwritten.
+    """
+    for nid in col.find_notes("tag:lls_*"):
         note = col.get_note(nid)
-        # Extract entry id from tag and replace lls_ with ga_
         new_tags = []
-        for t in note.tags:
-            if t.startswith("lls_"):
-                new_tags.append("ga_" + t[4:])
+        for tag in note.tags:
+            if tag.startswith("lls_"):
+                new_tags.append("ga_" + tag[4:])
             else:
-                new_tags.append(t)
+                new_tags.append(tag)
         note.tags = new_tags
-        
-        # Update Audio field if it references old media
         if "Audio" in note and note["Audio"]:
             note["Audio"] = note["Audio"].replace("lls_", "ga_")
-        
         col.update_note(note)
-    
-    # Rename media files
-    try:
-        if hasattr(col.media, "files"):
-            media_files = col.media.files() if callable(col.media.files) else list(col.media.files.keys()) if isinstance(col.media.files, dict) else list(col.media.files)
-        else:
-            media_files = []
-    except AttributeError:
-        media_files = []
-    for filename in media_files:
-        if filename.startswith("lls_") and filename.endswith(".mp3"):
-            new_filename = "ga_" + filename[4:]
-            try:
-                if hasattr(col.media, "read_data"):
-                    data = col.media.read_data(filename)
-                    col.media.write_data(new_filename, data)
-                elif isinstance(col.media.files, dict) and filename in col.media.files:
-                    col.media.files[new_filename] = col.media.files[filename]
-                # Note: we don't delete the old file per "nothing is ever deleted" rule
-            except Exception:
-                pass  # skip files that can't be read
+
+    media_dir = col.media.dir()
+    for filename in _legacy_media_filenames(col):
+        new_filename = "ga_" + filename[4:]
+        if col.media.have(new_filename):
+            # Do not let write_data() create a _2 duplicate or overwrite an
+            # existing destination.
+            continue
+        with open(os.path.join(media_dir, filename), "rb") as f:
+            data = f.read()
+        col.media.write_data(new_filename, data)
+        # The old file is deliberately retained per the never-delete rule.
 
 
 def migrate_collection(col):
