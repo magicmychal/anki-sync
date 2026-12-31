@@ -1,6 +1,6 @@
 # Research: Counter-based sync progress
 
-Status: draft
+Status: approved
 
 ## ADR-1: Migration counter model
 
