@@ -514,7 +514,20 @@ def pull_archived(server_url, token, timeout=120, opener=None, addon_version=Non
         raise SyncError("Could not reach the server: %s" % e.reason) from e
 
 
-def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200):
+def _archive_total(payload):
+    """Return the server word total plus first-page tombstones.
+
+    The server total excludes tombstones. When it is absent, the payload's
+    accumulated words are the available count; archive paging stops in that
+    case, preserving the existing no-total behavior.
+    """
+    total = payload.get("total")
+    if total is None:
+        total = len(payload.get("words") or [])
+    return total + len(payload.get("tombstones") or [])
+
+
+def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200, on_progress=None):
     """Fetch ALL pages of the archived endpoint. Returns the merged
     payload {sets, words, tombstones, total} or None on 404.
 
@@ -523,6 +536,10 @@ def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version
     subsequent pages' arrays are ignored. Only `words` accumulates
     across pages. Stop when: len(accumulated_words) >= total, or a page
     returns no words, or total is None (no paging support).
+
+    The optional `on_progress(done, total)` callback reports accumulated
+    words against the combined word-and-tombstone total. It is not called
+    for 404s, empty payloads, or later empty pages.
     """
     first = pull_archived(
         server_url, token, timeout=timeout, opener=opener,
@@ -534,6 +551,8 @@ def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version
     tombstones = first.get("tombstones") or []
     words = list(first.get("words") or [])
     total = first.get("total")
+    if on_progress is not None and (words or tombstones):
+        on_progress(len(words), _archive_total(first))
     if total is None or len(words) >= total or not (first.get("words") or []):
         return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
     while True:
@@ -548,6 +567,9 @@ def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version
         if not page_words:
             break
         words.extend(page_words)
+        if on_progress is not None:
+            # Later pages may repeat tombstones; the first payload counts them once.
+            on_progress(len(words), _archive_total(first))
         if total is not None and len(words) >= total:
             break
     return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}

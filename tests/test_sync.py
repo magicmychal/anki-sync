@@ -3217,6 +3217,106 @@ class PullArchivedTests(unittest.TestCase):
         self.assertEqual(len(result["words"]), 1)
         self.assertEqual(len(calls), 2)
 
+    def test_pull_archived_all_reports_single_page_counts(self):
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1"}],
+            "tombstones": [{"entryId": "t1"}],
+            "total": 1,
+        }
+        opener, _ = self._make_opener([(None, payload)])
+        progress = []
+        result = sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(1, 2)])
+        self.assertEqual(result["total"], 1)
+
+    def test_pull_archived_all_reports_pages_with_first_tombstones(self):
+        page1 = {
+            "sets": [],
+            "words": [{"id": "w1"}, {"id": "w2"}],
+            "tombstones": [{"entryId": "t1"}],
+            "total": 3,
+        }
+        page2 = {
+            "sets": [],
+            "words": [{"id": "w3"}],
+            "tombstones": [{"entryId": "t1"}],
+            "total": 3,
+        }
+        opener, _ = self._make_opener([(None, page1), (None, page2)])
+        progress = []
+        result = sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener, page_size=2,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(2, 4), (3, 4)])
+        self.assertEqual([word["id"] for word in result["words"]], ["w1", "w2", "w3"])
+        self.assertEqual(len(result["tombstones"]), 1)
+
+    def test_pull_archived_all_reports_tombstone_only_payload(self):
+        payload = {
+            "sets": [], "words": [],
+            "tombstones": [{"entryId": "t1"}, {"entryId": "t2"}],
+            "total": 0,
+        }
+        opener, _ = self._make_opener([(None, payload)])
+        progress = []
+        sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(0, 2)])
+
+    def test_pull_archived_all_does_not_report_empty_or_404(self):
+        cases = [
+            ((None, {"sets": [], "words": [], "tombstones": [], "total": 0}), False),
+            ((404, {}), True),
+        ]
+        for response, is_404 in cases:
+            with self.subTest(is_404=is_404):
+                opener, _ = self._make_opener([response])
+                progress = []
+                result = sync.pull_archived_all(
+                    "https://app.example.com/", "tok", opener=opener,
+                    on_progress=lambda done, total: progress.append((done, total)),
+                )
+                self.assertEqual(progress, [])
+                self.assertEqual(result is None, is_404)
+
+    def test_pull_archived_all_missing_total_uses_accumulated_words(self):
+        payload = {
+            "sets": [], "words": [{"id": "w1"}, {"id": "w2"}],
+            "tombstones": [{"entryId": "t1"}],
+        }
+        opener, _ = self._make_opener([(None, payload)])
+        progress = []
+        result = sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(2, 3)])
+        self.assertIsNone(result["total"])
+
+    def test_pull_archived_all_does_not_report_later_empty_page(self):
+        page1 = {
+            "sets": [], "words": [{"id": "w1"}],
+            "tombstones": [], "total": 2,
+        }
+        page2 = {
+            "sets": [], "words": [],
+            "tombstones": [{"entryId": "t1"}], "total": 2,
+        }
+        opener, _ = self._make_opener([(None, page1), (None, page2)])
+        progress = []
+        sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener, page_size=1,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(1, 2)])
+
 
 # anki-archive-sync (plan task 3): collection operation helpers
 class CollectionHelperTests(unittest.TestCase):
