@@ -1523,7 +1523,9 @@ def _filtered_descendant_names(col, name):
     prefix = name + "::"
     return [
         child_name
-        for child_name, _deck_id in col.decks.all_names_and_ids()
+        for child_name, _deck_id in _deck_name_id_pairs(
+            col.decks.all_names_and_ids()
+        )
         if child_name.startswith(prefix)
         and (col.decks.by_name(child_name) or {}).get("type", 0) != 0
     ]

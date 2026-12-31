@@ -1952,6 +1952,28 @@ class DeckMigrationTests(unittest.TestCase):
         self.assertEqual(col.decks.rename_calls, [])
         self.assertEqual(col.decks.remove_calls, [])
 
+    def test_filtered_descendant_protection_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        old_normal_child = old_parent + "::Normal"
+        col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.id(old_normal_child)
+        col.decks.types[child_id] = 1
+
+        unsupported = sync.migrate_decks(col)
+
+        self.assertEqual(len(unsupported), 1)
+        self.assertEqual(unsupported[0]["deck"], old_parent)
+        self.assertIn("filtered descendant", unsupported[0]["error"])
+        self.assertEqual(col.decks.rename_calls, [])
+        self.assertEqual(col.decks.remove_calls, [])
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn(old_normal_child, col.decks.names)
+
     def test_filtered_deck_is_left_untouched_and_reported(self):
         col = FakeCollection()
         model = self._model(col)
@@ -2072,6 +2094,22 @@ class DeckFallbackTests(unittest.TestCase):
         self.assertIn(old_parent, col.decks.names)
         self.assertIn(old_child, col.decks.names)
         self.assertIn(target_name, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+
+    def test_fallback_preserves_filtered_descendant_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.types[child_id] = 1
+
+        removed = sync._fallback_failed_decks(col, [(old_parent, parent_id)])
+
+        self.assertFalse(removed)
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
         self.assertEqual(col.decks.remove_calls, [])
 
     def test_unrelated_migration_error_does_not_remove_deck(self):
