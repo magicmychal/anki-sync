@@ -1,6 +1,6 @@
 # Spec: Counter-based progress during Anki sync
 
-From: `intent.md` (2026-12-31) · Status: draft
+From: `intent.md` (2026-12-31) · Status: approved
 
 ## Acceptance criteria
 
