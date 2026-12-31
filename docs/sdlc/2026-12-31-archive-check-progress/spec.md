@@ -1,6 +1,6 @@
 # Spec: Counter-based progress during Anki sync
 
-From: `intent.md` (2026-12-31) · Status: approved
+From: `intent.md` (2026-12-31) · Status: draft
 
 ## Acceptance criteria
 
@@ -8,24 +8,28 @@ Each criterion is independently checkable; validate-change walks this list
 with Pass/Fail and evidence.
 
 - AC1 — **Given** the archive endpoint returns a non-404 payload containing
-  archive entries, **When** the first archived page is received, **Then** the
-  sync emits an archive-specific `on_progress(done, total, label)` event with
-  count-based archived-entry progress, and the existing progress UI displays
-  that count-based phase. No archive indicator is emitted before data arrives
-  or for a 404 response.
+  archived words or tombstones, **When** the first archived page is received,
+  **Then** the sync emits an archive-specific `on_progress(done, total, label)`
+  event with count-based progress. `total` is the server word total plus the
+  number of tombstones on the first page (or the single response's counts
+  when no server total is supplied); retrieval events count accumulated
+  words, and completion after local processing includes the tombstones. The
+  existing progress UI displays that count-based phase. No archive indicator
+  is emitted before data arrives, for a 404 response, or when both words and
+  tombstones are empty.
 - AC2 — **Given** the server returns an archived payload, **When** archive and
   restore signals are applied to the collection, **Then** the archive-check
   phase remains represented by count-based progress until that local
-  processing is complete, and the existing archive result counts are
-  unchanged.
+  processing is complete; the completion event includes tombstones, and the
+  existing archive result counts are unchanged.
 - AC3 — **Given** an old server returns HTTP 404 for the archive endpoint,
   **When** the sync handles that response, **Then** no archive progress
   indicator is shown, the existing fallback is preserved, sync continues, the
   archive result remains zeroed, and no archive failure is invented.
-- AC4 — **Given** legacy data exists and a migration work count has been
-  defined, **When** migration starts and runs, **Then** the sync emits
-  migration-specific count-based progress before and during migration without
-  changing migration behavior.
+- AC4 — **Given** legacy data exists, **When** migration starts and runs,
+  **Then** the sync emits migration-specific count-based progress using the
+  approved four-phase counter (notetype, decks, notes, media) before and
+  during migration without changing migration behavior.
 - AC5 — **Given** no legacy data exists, **When** a sync runs, **Then** no
   migration progress label is emitted and the existing clean-sync flow is
   preserved.
@@ -41,27 +45,33 @@ with Pass/Fail and evidence.
   rendered by the add-on, **Then** the label is escaped, contains no bearer
   token or server error details, and is delivered through the existing
   main-thread progress path.
-- AC9 — **Given** the archive endpoint returns multiple pages or an empty
-  payload, **When** the archive check runs, **Then** the existing paging and
-  archive-processing behavior is preserved while count-based progress events
-  do not duplicate or drop archive entries. An empty payload has no archive
-  work to count and does not produce an archive indicator.
+- AC9 — **Given** the archive endpoint returns multiple pages, an empty
+  payload, or a tombstone-only payload, **When** the archive check runs, **Then**
+  the existing paging and archive-processing behavior is preserved while
+  count-based progress events do not duplicate or drop archive entries.
+  First-page tombstones are included once in the total and are not duplicated
+  on later pages. When both words and tombstones are empty, no archive
+  indicator is produced.
 
 ## Technical requirements
 
 Mapped to exact existing files.
 
 - Extend the archive retrieval path with an optional progress callback that
-  reports retrieved archived entries against the server-reported total, and
-  pass that callback from the archive phase — `sync.py` (`pull_archived_all()`
-  and `sync_all()`).
-- Emit archive-phase progress only when archive data is returned; preserve
-  the existing archive HTTP functions, paging semantics, response shape,
-  authentication, error handling, and 404 fallback — `sync.py`.
+  reports accumulated archived words against a combined total of the server
+  word total plus first-page tombstones (or the single response's counts when
+  no server total is supplied), and pass that callback from the archive phase
+  — `sync.py` (`pull_archived_all()` and `sync_all()`).
+- After local archive/restore processing, emit a completion event whose
+  `done` value includes those tombstones; do not change archive mutations —
+  `sync.py` (`sync_all()`).
+- Emit archive-phase progress only when words or tombstones are returned;
+  preserve the existing archive HTTP functions, paging semantics, response
+  shape, authentication, error handling, and 404 fallback — `sync.py`.
 - Add count-based migration progress through the existing `PHASE_MIGRATION`
-  callback path, using the migration work-count model resolved from the open
-  technical question; do not change migration operations — `sync.py`
-  (`sync_all()` and `migrate_collection()`).
+  callback path using ADR-1's four fixed phases (notetype, decks, notes,
+  media), with `done` advancing from 0 to 4; do not change migration
+  operations — `sync.py` (`sync_all()` and `migrate_collection()`).
 - Emit audio progress with the existing `audio_done`/`audio_total` values
   before each audio request and during audio writes; preserve audio retries,
   errors, media writes, and result fields — `sync.py` (`sync_all()` and
@@ -130,30 +140,30 @@ Mapped to exact existing files.
 
 - Old server/404: preserve the existing silent archive fallback and zeroed
   result, and show no archive indicator.
-- Empty archived payload: preserve the existing behavior and show no archive
-  indicator because there is no countable archive work.
+- Empty archived payload: when both `words` and `tombstones` are empty,
+  preserve the existing behavior and show no archive indicator because there
+  is no countable archive work.
+- Tombstone-only payload: show count-based archive progress using the
+  tombstone count and complete it after local archive processing.
 - Multi-page archived payload: preserve first-page `sets`/`tombstones` and
-  accumulated `words` semantics while reporting retrieved/total counts.
+  accumulated `words` semantics while reporting retrieved-word counts against
+  the combined total; later pages must not duplicate first-page tombstones.
 - Archive request failure: retain the existing non-fatal failure recording and
   continue to audio; token errors must still propagate.
 - Clean collection: emit no migration label and preserve the existing flow.
 - No pending audio work: make no audio request and invent no audio progress.
-- Migration without a meaningful existing count: use the agreed count model
-  from the open technical question rather than leaving an unexplained pause.
+- Migration progress uses ADR-1's fixed four-phase counter; no legacy-item
+  pre-scan is required and no indeterminate pause is introduced.
 - Qt automatic close/reset at 100%: accepted; no special add-on handling is
   required.
 
 ## Flagged concerns
 
-- Migration does not currently have a single obvious work count. The counter's
-  `total` must be defined before implementation; using an arbitrary count
-  would make the progress misleading.
+- None.
 
 ## Open technical questions
 
-1. What concrete work items should form the migration counter's `total` (for
-   example legacy decks, notes, media files, or migration steps), and can that
-   total be computed without changing migration behavior?
+- None. ADR-1 resolves the migration counter model as four fixed phases.
 
 ## Resolved decisions
 
@@ -162,6 +172,11 @@ Mapped to exact existing files.
 2. The archive indicator is shown only when archive data is returned; 404 and
    empty-payload cases do not show it.
 3. Qt automatic close/reset behavior is accepted; disabling it is not required.
+4. The archive counter includes archived words and first-page tombstones;
+   its total is the server word total plus the tombstone count, with
+   completion after local archive processing.
+5. Migration uses ADR-1's fixed four-phase counter (notetype, decks, notes,
+   media), with `done` advancing from 0 to 4.
 
 ## Traceability check
 
@@ -177,4 +192,5 @@ Mapped to exact existing files.
   explicitly includes migration and audio.
 - Qt auto-close is recorded as an accepted decision, not an unresolved
   requirement.
-- The migration counting model remains an explicit open technical question.
+- The migration counting model is resolved by approved ADR-1 and mapped to
+  AC4 and the migration technical requirement.
