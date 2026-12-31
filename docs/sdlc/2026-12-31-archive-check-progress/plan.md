@@ -321,8 +321,8 @@ full suite is trusted.
 
 1. Focused RED/GREEN tests for Tasks 1–6, then `python3 -m pytest tests -v`.
 2. Real-Anki harness from Task 7 using the documented official-wheel setup.
-3. `bash build.sh` and package inspection; manifest remains `human_version:
-   1.6.1`, `min_point_version: 50`.
+3. `bash build.sh` and package inspection; the explicit release has
+   `human_version: 1.7.0` and `min_point_version: 50`.
 4. Manual throwaway-collection Anki GUI smoke test with actual progress and
    archive/audio/migration observations recorded in `validation.md`.
 
@@ -345,5 +345,12 @@ full suite is trusted.
 - Task 6 — as planned (`32dbee0`).
 - Task 7 — as planned (`e3b6979`); the real-Anki harness passed on 2.1.50,
   26.09.5, and 26.11.
-- Task 8 — automated portion as planned; the manual GUI smoke test remains
-  pending; see `validation.md`.
+- Task 8 — as planned; automated checks passed and the owner confirmed the
+  manual GUI check works; see `validation.md`.
+
+## Release update
+
+The owner explicitly requested a minor-version release and selected `1.7.0`.
+`manifest.json` `human_version` is bumped from `1.6.1` to `1.7.0` as an
+explicit release-request exception to the original no-bump scope. CI will
+publish `anki-addon-v1.7.0` when the release pull request is merged to `main`.
