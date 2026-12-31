@@ -1,6 +1,6 @@
 # Intent: Show progress during the Anki archive check
 
-Author: Michal Pawlicki · Date: 2026-12-31 · Status: approved
+Author: Michal Pawlicki · Date: 2026-12-31 · Status: draft
 
 ## Problem
 
@@ -12,10 +12,12 @@ whether the sync is still working or has stalled.
 
 ## Proposed outcome
 
-After this change, a user running a sync sees an explicit archive-check
-progress indicator during the archive-check phase. The indicator makes it
-clear that Anki is still processing archive and restore signals instead of
-leaving an unexplained pause between the cards and audio phases.
+After this change, a user running a sync sees count-based archive-check
+progress (`done`/`total`) while archive data is being retrieved and applied.
+The indicator appears only when the server returns archive data; a 404
+fallback does not show it. The user can tell that Anki is still processing
+archive and restore signals instead of leaving an unexplained pause between
+the cards and audio phases.
 
 ## Affected parts of the app
 
@@ -24,6 +26,8 @@ leaving an unexplained pause between the cards and audio phases.
   synchronization.
 - Unit tests and the local real-Anki regression check for the progress
   behavior.
+- The repository agent instructions, which record the counter-based sync
+  progress convention.
 
 ## Constraints
 
@@ -42,17 +46,25 @@ leaving an unexplained pause between the cards and audio phases.
 
 - We are NOT changing the server API or database.
 - We are NOT changing archive or restore semantics.
-- We are NOT adding progress feedback for the audio-generation phase; that
-  is a separate concern.
+- We are NOT adding progress feedback for the audio-generation phase in this
+  change; whether the repo-wide convention requires that follow-up is an open
+  question.
 - We are NOT redesigning the sync options dialog or adding configuration.
 - We are NOT publishing a release or changing the add-on version.
 
+## Decisions
+
+- Archive progress is count-based (`done`/`total`), using archived-entry
+  counts rather than an indeterminate phase indicator.
+- The archive indicator is shown only when the server returns archive data;
+  a 404 fallback does not show it.
+- `AGENTS.md` records the repo-wide counter-based progress convention for
+  Anki sync actions.
+
 ## Open questions
 
-- Should the archive check use an indeterminate phase indicator or report
-  progress as archived entries are retrieved?
-- Should the indicator remain visible when an old server returns 404 for the
-  archive endpoint, or only when archive data is actually returned?
+- Does the repo-wide counter-based convention require this change to also
+  update the audio and migration phases, or are those separate follow-ups?
 
 ## Source
 

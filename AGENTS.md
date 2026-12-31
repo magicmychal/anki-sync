@@ -59,6 +59,11 @@ add-on runs inside Anki and connects *out* to the server with a bearer token.
 
 ## Rules that matter
 
+- **Counter-based sync progress.** All actions in the Anki sync must use
+  counter-based progress (`done`/`total`). If an action has no meaningful
+  count, define one or explicitly surface that limitation; never leave an
+  unexplained indeterminate pause. Archive progress is shown only when the
+  server returns archive data, not on a 404 fallback.
 - **Never log or expose the bearer token.** It lives only in Anki's add-on
   config (via `mw.addonManager`). Never `print()` it, never include it in
   error messages, never write it to any file the add-on creates.
