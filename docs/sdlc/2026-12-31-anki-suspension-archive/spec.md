@@ -1,6 +1,6 @@
 # Spec: Propagate manual Anki suspension to the app archive
 
-From: `intent.md` (2026-12-31) · Status: draft
+From: `intent.md` (2026-12-31) · Status: approved
 
 ## Acceptance criteria
 
