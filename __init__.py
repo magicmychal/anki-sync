@@ -143,7 +143,7 @@ def run_with_ui():
             if progress_dialog is not None:
                 progress_dialog.setMaximum(max(total, 1))
                 progress_dialog.setValue(min(done, total))
-                suffix = " — %d/%d cards" % (done, total) if total else ""
+                suffix = " — %d/%d %s" % (done, total, sync._progress_unit(label)) if total else ""
                 # F-1 (CWE-79): label embeds a server-provided deck name.
                 # QProgressDialog's label is a QLabel (AutoText renders HTML) — escape.
                 safe_label = html.escape(label or PROGRESS_LABEL, quote=False)

@@ -514,7 +514,20 @@ def pull_archived(server_url, token, timeout=120, opener=None, addon_version=Non
         raise SyncError("Could not reach the server: %s" % e.reason) from e
 
 
-def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200):
+def _archive_total(payload):
+    """Return the server word total plus first-page tombstones.
+
+    The server total excludes tombstones. When it is absent, the payload's
+    accumulated words are the available count; archive paging stops in that
+    case, preserving the existing no-total behavior.
+    """
+    total = payload.get("total")
+    if total is None:
+        total = len(payload.get("words") or [])
+    return total + len(payload.get("tombstones") or [])
+
+
+def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version=None, set_id=None, page_size=200, on_progress=None):
     """Fetch ALL pages of the archived endpoint. Returns the merged
     payload {sets, words, tombstones, total} or None on 404.
 
@@ -523,6 +536,10 @@ def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version
     subsequent pages' arrays are ignored. Only `words` accumulates
     across pages. Stop when: len(accumulated_words) >= total, or a page
     returns no words, or total is None (no paging support).
+
+    The optional `on_progress(done, total)` callback reports accumulated
+    words against the combined word-and-tombstone total. It is not called
+    for 404s, empty payloads, or later empty pages.
     """
     first = pull_archived(
         server_url, token, timeout=timeout, opener=opener,
@@ -534,6 +551,8 @@ def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version
     tombstones = first.get("tombstones") or []
     words = list(first.get("words") or [])
     total = first.get("total")
+    if on_progress is not None and (words or tombstones):
+        on_progress(len(words), _archive_total(first))
     if total is None or len(words) >= total or not (first.get("words") or []):
         return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
     while True:
@@ -548,6 +567,9 @@ def pull_archived_all(server_url, token, timeout=120, opener=None, addon_version
         if not page_words:
             break
         words.extend(page_words)
+        if on_progress is not None:
+            # Later pages may repeat tombstones; the first payload counts them once.
+            on_progress(len(words), _archive_total(first))
         if total is not None and len(words) >= total:
             break
     return {"sets": sets, "words": words, "tombstones": tombstones, "total": total}
@@ -1369,6 +1391,16 @@ class ProgressTracker:
 PHASE_NOTES = "Writing notes…"
 PHASE_AUDIO = "Generating audio…"
 PHASE_MIGRATION = "Migration in progress…"
+PHASE_ARCHIVE = "Checking archive changes…"
+
+
+def _progress_unit(label):
+    """Return the counter unit used by the progress dialog for a phase."""
+    if label == PHASE_MIGRATION:
+        return "phases"
+    if label == PHASE_ARCHIVE:
+        return "entries"
+    return "cards"
 
 
 def _phase(on_progress, label):
@@ -1455,11 +1487,25 @@ def _legacy_media_filenames(col):
     )
 
 
+def _deck_name_id_pairs(entries):
+    """Normalize native DeckNameId objects and legacy tuple pairs."""
+    pairs = []
+    for entry in entries:
+        if isinstance(entry, (tuple, list)):
+            name, deck_id = entry
+        else:
+            name, deck_id = entry.name, entry.id
+        pairs.append((name, deck_id))
+    return pairs
+
+
 def _legacy_deck_name_id_pairs(col):
     """Return ``(name, id)`` pairs for legacy decks using public APIs."""
     return [
         (name, deck_id)
-        for name, deck_id in col.decks.all_names_and_ids()
+        for name, deck_id in _deck_name_id_pairs(
+            col.decks.all_names_and_ids()
+        )
         if name.startswith(LEGACY_DECK_PREFIX)
     ]
 
@@ -1509,7 +1555,9 @@ def _filtered_descendant_names(col, name):
     prefix = name + "::"
     return [
         child_name
-        for child_name, _deck_id in col.decks.all_names_and_ids()
+        for child_name, _deck_id in _deck_name_id_pairs(
+            col.decks.all_names_and_ids()
+        )
         if child_name.startswith(prefix)
         and (col.decks.by_name(child_name) or {}).get("type", 0) != 0
     ]
@@ -1525,7 +1573,9 @@ def _merge_deck_into_target(col, old_name, old_id, target_id):
     child_prefix = old_name + "::"
     if any(
         name.startswith(child_prefix)
-        for name, _deck_id in col.decks.all_names_and_ids()
+        for name, _deck_id in _deck_name_id_pairs(
+            col.decks.all_names_and_ids()
+        )
     ):
         raise SyncError("Legacy deck %s still has child decks" % old_name)
     # The source is empty and has no children: this is merge cleanup, not the
@@ -1681,13 +1731,8 @@ def migrate_decks(col):
     return issues
 
 
-def migrate_notes_and_media(col):
-    """Migrate legacy note tags, Audio references, and media files.
-
-    Media migration uses only the Anki 2.1.50 public surface: ``media.dir()``
-    for stdlib reads and ``media.write_data()`` for the destination. Old files
-    are retained, and an existing destination is never overwritten.
-    """
+def migrate_notes(col):
+    """Migrate legacy note tags and Audio references."""
     for nid in col.find_notes("tag:lls_*"):
         note = col.get_note(nid)
         new_tags = []
@@ -1701,6 +1746,12 @@ def migrate_notes_and_media(col):
             note["Audio"] = re.sub(r"(?i)(\[sound:)lls_", r"\1ga_", note["Audio"])
         col.update_note(note)
 
+
+def migrate_media(col):
+    """Migrate legacy media files using the public Anki 2.1.50 surface.
+
+    Old files are retained, and an existing destination is never overwritten.
+    """
     media_dir = col.media.dir()
     for filename in _legacy_media_filenames(col):
         new_filename = "ga_" + filename[4:]
@@ -1714,11 +1765,30 @@ def migrate_notes_and_media(col):
         # The old file is deliberately retained per the never-delete rule.
 
 
-def migrate_collection(col):
-    """Run all migrations and return structured migration issues."""
+def migrate_notes_and_media(col):
+    """Compatibility wrapper for the original combined migration operation."""
+    migrate_notes(col)
+    migrate_media(col)
+
+
+def migrate_collection(col, on_progress=None):
+    """Run all migrations and return structured migration issues.
+
+    The optional callback reports the four fixed phases after each successful
+    phase: notetype, decks, notes, and media.
+    """
     migrate_notetype(col)
+    if on_progress is not None:
+        on_progress(1, 4)
     issues = migrate_decks(col)
-    migrate_notes_and_media(col)
+    if on_progress is not None:
+        on_progress(2, 4)
+    migrate_notes(col)
+    if on_progress is not None:
+        on_progress(3, 4)
+    migrate_media(col)
+    if on_progress is not None:
+        on_progress(4, 4)
     return issues
 
 
@@ -1761,11 +1831,17 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         if on_progress:
             on_progress(done, max(total, 1), label)
 
-    # Detect legacy data read-only before migration. The label is emitted only
-    # for legacy collections and remains in place until migration returns.
-    if has_legacy_data(col):
-        emit(0, max(notes_total, 1), PHASE_MIGRATION)
-    migration_issues = migrate_collection(col)
+    # Detect legacy data read-only before migration. The four-phase label is
+    # emitted only for legacy collections with a progress caller.
+    legacy_data = has_legacy_data(col)
+    if legacy_data and on_progress is not None:
+        emit(0, 4, PHASE_MIGRATION)
+        migration_issues = migrate_collection(
+            col,
+            on_progress=lambda done, total: emit(done, total, PHASE_MIGRATION),
+        )
+    else:
+        migration_issues = migrate_collection(col)
     failures.extend(migration_issues or [])
 
     def notes_phase(label, set_id, pull):
@@ -1829,8 +1905,12 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     # the archive phase without aborting the sync.
     archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0}
     try:
+        archive_cb = None
+        if on_progress:
+            archive_cb = lambda done, total: emit(done, total, PHASE_ARCHIVE)
         archived_payload = pull_archived_all(
             server_url, token, timeout=timeout, opener=opener, addon_version=addon_version,
+            on_progress=archive_cb,
         )
         if archived_payload is not None:
             applied = apply_archive_signal(col, archived_payload)
@@ -1840,6 +1920,14 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
             archive_result["skipped"] = applied["skipped"]
             archive_result["archived_notes"] = applied.get("archived_notes", 0)
             archive_result["unsuspended"] = unsuspended
+            archive_words = archived_payload.get("words") or []
+            archive_tombstones = archived_payload.get("tombstones") or []
+            if archive_words or archive_tombstones:
+                emit(
+                    len(archive_words) + len(archive_tombstones),
+                    _archive_total(archived_payload),
+                    PHASE_ARCHIVE,
+                )
     except (TokenInvalidError, TokenExpiredError):
         raise  # token errors always propagate
     except SyncError as e:
@@ -1858,10 +1946,14 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         item["result"]["audio_written"] = 0
         for start in range(0, len(ids), AUDIO_BATCH):
             chunk = ids[start:start + AUDIO_BATCH]
-            audio_map, err = _retry_once(lambda: pull_audio(
-                server_url, token, chunk, timeout=timeout, opener=opener,
-                addon_version=addon_version, set_id=item["set_id"], speed=speed, force=force,
-            ))
+            def pull_audio_chunk():
+                emit(audio_done, audio_total, PHASE_AUDIO)
+                return pull_audio(
+                    server_url, token, chunk, timeout=timeout, opener=opener,
+                    addon_version=addon_version, set_id=item["set_id"], speed=speed, force=force,
+                )
+
+            audio_map, err = _retry_once(pull_audio_chunk)
             if err is not None:
                 # The notes are already in Anki; report the audio and move on.
                 failures.append({"deck": deck_name, "error": str(err)})

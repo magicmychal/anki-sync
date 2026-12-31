@@ -194,12 +194,21 @@ class FakeModels:
         self._sync_name_keys()
 
 
+class FakeDeckNameId:
+    """Non-iterable DeckNameId-shaped result used by compatibility tests."""
+
+    def __init__(self, name, deck_id):
+        self.name = name
+        self.id = deck_id
+
+
 class FakeDecks:
     def __init__(self):
         self.names = {}
         self.types = {}
         self.rename_calls = []
         self.remove_calls = []
+        self.object_results = False
         self._col = None
 
     def id(self, name):
@@ -217,6 +226,11 @@ class FakeDecks:
         return {"id": deck_id, "name": name, "type": self.types.get(deck_id, 0)}
 
     def all_names_and_ids(self):
+        if self.object_results:
+            return [
+                FakeDeckNameId(name, deck_id)
+                for name, deck_id in self.names.items()
+            ]
         return list(self.names.items())
 
     def _resolve_id(self, deck_or_id):
@@ -468,6 +482,36 @@ class LegacyDetectionTests(unittest.TestCase):
             [("Language Skill Up::German", deck_id)],
         )
 
+    def test_legacy_deck_is_detected_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        deck_id = col.decks.id("Language Skill Up::German")
+        self.assertTrue(sync.has_legacy_data(col))
+        self.assertEqual(
+            sync._legacy_deck_name_id_pairs(col),
+            [("Language Skill Up::German", deck_id)],
+        )
+
+    def test_deck_name_id_pairs_accept_mixed_and_empty_results(self):
+        entries = [
+            FakeDeckNameId("Language Skill Up::German", 1),
+            ("Other::Deck", 2),
+        ]
+        self.assertEqual(
+            sync._deck_name_id_pairs(entries),
+            [("Language Skill Up::German", 1), ("Other::Deck", 2)],
+        )
+        self.assertEqual(sync._deck_name_id_pairs([]), [])
+
+    def test_clean_collection_with_object_results_has_no_legacy_data(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        self.assertEqual(
+            sync._deck_name_id_pairs(col.decks.all_names_and_ids()), []
+        )
+        self.assertFalse(sync.has_legacy_data(col))
+        self.assertEqual(sync._legacy_deck_name_id_pairs(col), [])
+
     def test_legacy_tag_is_detected(self):
         col = FakeCollection()
         self._add_note(col, ["lls_w1"])
@@ -577,6 +621,19 @@ class MediaMigrationTests(unittest.TestCase):
 
         self.assertEqual(delegate.files["ga_w1.mp3"], b"old audio")
         self.assertEqual(delegate.files["lls_w1.mp3"], b"old audio")
+
+    def test_migrate_notes_and_media_wrapper_preserves_order(self):
+        col = FakeCollection()
+        calls = []
+        with mock.patch.object(
+            sync, "migrate_notes", create=True,
+            side_effect=lambda _col: calls.append("notes"),
+        ), mock.patch.object(
+            sync, "migrate_media", create=True,
+            side_effect=lambda _col: calls.append("media"),
+        ):
+            sync.migrate_notes_and_media(col)
+        self.assertEqual(calls, ["notes", "media"])
 
 
 class SyncCoreTests(unittest.TestCase):
@@ -1714,9 +1771,11 @@ class MigrationProgressTests(unittest.TestCase):
         events = []
         original_migrate = sync.migrate_collection
 
-        def wrapped_migrate(collection):
+        def wrapped_migrate(collection, on_progress=None):
             events.append(("migration", None))
-            return original_migrate(collection)
+            if on_progress is None:
+                return original_migrate(collection)
+            return original_migrate(collection, on_progress=on_progress)
 
         opener, _calls = _router(_standard_routes())
         with mock.patch.object(sync, "migrate_collection", new=wrapped_migrate):
@@ -1749,6 +1808,32 @@ class MigrationProgressTests(unittest.TestCase):
         labels = [label for kind, label in events if kind == "progress"]
         self.assertLess(labels.index(sync.PHASE_MIGRATION), labels.index(sync.PHASE_NOTES))
 
+    def test_clean_sync_with_object_results_matches_tuple_flow(self):
+        tuple_col = FakeCollection()
+        object_col = FakeCollection()
+        object_col.decks.object_results = True
+
+        tuple_events, tuple_result = self._run_with_events(tuple_col)
+        object_events, object_result = self._run_with_events(object_col)
+
+        self.assertEqual(object_result, tuple_result)
+        self.assertEqual(object_events, tuple_events)
+        labels = [label for kind, label in object_events if kind == "progress"]
+        self.assertNotIn(sync.PHASE_MIGRATION, labels)
+
+    def test_legacy_sync_with_object_results_emits_migration_label(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        col.decks.id("Language Skill Up::German")
+
+        events, result = self._run_with_events(col)
+
+        migration_index = events.index(("migration", None))
+        self.assertEqual(events[0], ("progress", sync.PHASE_MIGRATION))
+        self.assertEqual(events[migration_index - 1], ("progress", sync.PHASE_MIGRATION))
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(len(result["decks"]), 1)
+
     def test_blocked_deck_is_reported_in_sync_result(self):
         col = FakeCollection()
         old_parent = "Language Skill Up::German"
@@ -1763,6 +1848,42 @@ class MigrationProgressTests(unittest.TestCase):
             failure["deck"] == old_parent and "filtered descendant" in failure["error"]
             for failure in result["failures"]
         ))
+
+    def test_migrate_collection_reports_four_phases(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events = []
+        sync.migrate_collection(
+            col, on_progress=lambda done, total: events.append((done, total)),
+        )
+        self.assertEqual(events, [(1, 4), (2, 4), (3, 4), (4, 4)])
+
+    def test_legacy_sync_emits_fixed_migration_counter(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events = []
+        opener, _ = _router(_standard_routes())
+        sync.sync_all(
+            col, "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_MIGRATION else None,
+        )
+        self.assertEqual(events, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)])
+
+    def test_migration_error_does_not_emit_final_phase(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events = []
+        opener, _ = _router(_standard_routes())
+        with mock.patch.object(sync, "migrate_media", side_effect=RuntimeError("media failed")):
+            with self.assertRaises(RuntimeError):
+                sync.sync_all(
+                    col, "https://app.example.com", "t", opener=opener,
+                    on_progress=lambda done, total, label: events.append((done, total))
+                    if label == sync.PHASE_MIGRATION else None,
+                )
+        self.assertEqual(events, [(0, 4), (1, 4), (2, 4), (3, 4)])
+        self.assertNotIn((4, 4), events)
 
 
 class DeckMigrationTests(unittest.TestCase):
@@ -1908,6 +2029,45 @@ class DeckMigrationTests(unittest.TestCase):
         self.assertEqual(col.decks.rename_calls, [])
         self.assertEqual(col.decks.remove_calls, [])
 
+    def test_child_deck_guard_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        old_name = "Language Skill Up::German"
+        old_child = old_name + "::Legacy"
+        old_id = col.decks.id(old_name)
+        col.decks.id(old_child)
+        target_id = col.decks.id("genau.academy::German")
+
+        with self.assertRaises(sync.SyncError) as ctx:
+            sync._merge_deck_into_target(col, old_name, old_id, target_id)
+
+        self.assertIn("still has child decks", str(ctx.exception))
+        self.assertEqual(col.decks.remove_calls, [])
+        self.assertIn(old_name, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+
+    def test_filtered_descendant_protection_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        old_normal_child = old_parent + "::Normal"
+        col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.id(old_normal_child)
+        col.decks.types[child_id] = 1
+
+        unsupported = sync.migrate_decks(col)
+
+        self.assertEqual(len(unsupported), 1)
+        self.assertEqual(unsupported[0]["deck"], old_parent)
+        self.assertIn("filtered descendant", unsupported[0]["error"])
+        self.assertEqual(col.decks.rename_calls, [])
+        self.assertEqual(col.decks.remove_calls, [])
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertIn(old_normal_child, col.decks.names)
+
     def test_filtered_deck_is_left_untouched_and_reported(self):
         col = FakeCollection()
         model = self._model(col)
@@ -2030,6 +2190,22 @@ class DeckFallbackTests(unittest.TestCase):
         self.assertIn(target_name, col.decks.names)
         self.assertEqual(col.decks.remove_calls, [])
 
+    def test_fallback_preserves_filtered_descendant_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        old_parent = "Language Skill Up::German"
+        old_child = old_parent + "::Filtered"
+        parent_id = col.decks.id(old_parent)
+        child_id = col.decks.id(old_child)
+        col.decks.types[child_id] = 1
+
+        removed = sync._fallback_failed_decks(col, [(old_parent, parent_id)])
+
+        self.assertFalse(removed)
+        self.assertIn(old_parent, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+
     def test_unrelated_migration_error_does_not_remove_deck(self):
         col = FakeCollection()
         self._model(col)
@@ -2042,6 +2218,34 @@ class DeckFallbackTests(unittest.TestCase):
 
         self.assertIn(old_name, col.decks.names)
         self.assertEqual(col.decks.remove_calls, [])
+
+    def test_stale_old_id_with_object_results_does_not_remove_deck(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        old_id = col.decks.id(old_name)
+        self._add_note(col, model, old_id, "ga_old", "der Alte")
+        before = [
+            (note.id, list(note.tags), list(note.fields),
+             [card.did for card in note.cards()])
+            for note in col.notes
+        ]
+        col.decks.names["Renamed::Deck"] = col.decks.names.pop(old_name)
+
+        removed = sync._fallback_failed_decks(col, [(old_name, old_id)])
+
+        self.assertFalse(removed)
+        self.assertIn("Renamed::Deck", col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+        self.assertEqual(
+            [
+                (note.id, list(note.tags), list(note.fields),
+                 [card.did for card in note.cards()])
+                for note in col.notes
+            ],
+            before,
+        )
 
     def test_stale_old_id_does_not_remove_deck(self):
         col = FakeCollection()
@@ -2397,6 +2601,91 @@ class NotesFirstSyncAllTests(unittest.TestCase):
         self.assertEqual(calls, [{"ids": ["g1"]}, {"ids": ["wa1"], "set": "s1"}])
         self.assertEqual(len(col.notes), 2)
 
+    def test_audio_progress_precedes_request_and_ends_at_total(self):
+        events = []
+        audio_handler = _audio_ok()
+
+        def recording_audio(req):
+            events.append(("request", None, None))
+            return audio_handler(req)
+
+        routes = self._routes(
+            sets=[],
+            audio=recording_audio,
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])),
+        )
+        opener, _ = _router(routes)
+
+        def on_progress(done, total, label):
+            if label == sync.PHASE_AUDIO:
+                events.append(("progress", done, total))
+
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=on_progress,
+        )
+        self.assertEqual(result["failures"], [])
+        first_request = next(i for i, event in enumerate(events) if event[0] == "request")
+        first_progress = next(i for i, event in enumerate(events) if event[0] == "progress")
+        self.assertLess(first_progress, first_request)
+        progress_values = [(event[1], event[2]) for event in events if event[0] == "progress"]
+        self.assertEqual(progress_values, sorted(progress_values))
+        self.assertEqual(progress_values[-1], (2, 2))
+
+    def test_audio_progress_precedes_retry_attempts(self):
+        events = []
+        audio_calls = []
+
+        def flaky_audio(req):
+            audio_calls.append(req)
+            events.append(("request", len(audio_calls), None))
+            if len(audio_calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "err", {}, io.BytesIO(b"{}"),
+                )
+            return _audio_ok()(req)
+
+        routes = self._routes(
+            sets=[],
+            audio=flaky_audio,
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])),
+        )
+        opener, _ = _router(routes)
+
+        def on_progress(done, total, label):
+            if label == sync.PHASE_AUDIO:
+                events.append(("progress", done, total))
+
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=on_progress,
+        )
+        self.assertEqual(len(audio_calls), 2)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual([event[0] for event in events[:4]],
+                         ["progress", "request", "progress", "request"])
+        self.assertEqual(events[0][1], 0)
+        self.assertEqual(events[2][1], 0)
+
+    def test_unchanged_resync_emits_no_audio_progress(self):
+        routes = self._routes(
+            sets=[],
+            audio=_audio_ok(),
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])),
+        )
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        calls.clear()
+        events = []
+        sync.sync_all(
+            col, "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_AUDIO else None,
+        )
+        self.assertEqual(events, [])
+        self.assertFalse(any("/api/anki-sync/audio" in url for url in calls))
+
     def test_progress_reports_both_phases_with_cumulative_values(self):
         seen = []
         routes = self._routes(
@@ -2699,6 +2988,22 @@ class ProgressTrackerTests(unittest.TestCase):
         self.assertEqual(tracker._extract_deck("Downloading przymiotniki pozytywne…"), "przymiotniki pozytywne")
         self.assertIsNone(tracker._extract_deck(None))
         self.assertIsNone(tracker._extract_deck(""))
+
+
+class ProgressUnitTests(unittest.TestCase):
+    def test_progress_unit_matches_phase(self):
+        self.assertEqual(sync.PHASE_ARCHIVE, "Checking archive changes…")
+        cases = [
+            (sync.PHASE_MIGRATION, "phases"),
+            (sync.PHASE_ARCHIVE, "entries"),
+            (sync.PHASE_NOTES, "cards"),
+            (sync.PHASE_AUDIO, "cards"),
+            ("Downloading Travel…", "cards"),
+            (None, "cards"),
+        ]
+        for label, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(sync._progress_unit(label), expected)
 
 
 # --- security hardening 2026-12-27: findings F-1/F-2/F-3 + HTTPS enforcement ---
@@ -3047,6 +3352,106 @@ class PullArchivedTests(unittest.TestCase):
                                         opener=opener, page_size=1)
         self.assertEqual(len(result["words"]), 1)
         self.assertEqual(len(calls), 2)
+
+    def test_pull_archived_all_reports_single_page_counts(self):
+        payload = {
+            "sets": [],
+            "words": [{"id": "w1"}],
+            "tombstones": [{"entryId": "t1"}],
+            "total": 1,
+        }
+        opener, _ = self._make_opener([(None, payload)])
+        progress = []
+        result = sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(1, 2)])
+        self.assertEqual(result["total"], 1)
+
+    def test_pull_archived_all_reports_pages_with_first_tombstones(self):
+        page1 = {
+            "sets": [],
+            "words": [{"id": "w1"}, {"id": "w2"}],
+            "tombstones": [{"entryId": "t1"}],
+            "total": 3,
+        }
+        page2 = {
+            "sets": [],
+            "words": [{"id": "w3"}],
+            "tombstones": [{"entryId": "t1"}],
+            "total": 3,
+        }
+        opener, _ = self._make_opener([(None, page1), (None, page2)])
+        progress = []
+        result = sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener, page_size=2,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(2, 4), (3, 4)])
+        self.assertEqual([word["id"] for word in result["words"]], ["w1", "w2", "w3"])
+        self.assertEqual(len(result["tombstones"]), 1)
+
+    def test_pull_archived_all_reports_tombstone_only_payload(self):
+        payload = {
+            "sets": [], "words": [],
+            "tombstones": [{"entryId": "t1"}, {"entryId": "t2"}],
+            "total": 0,
+        }
+        opener, _ = self._make_opener([(None, payload)])
+        progress = []
+        sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(0, 2)])
+
+    def test_pull_archived_all_does_not_report_empty_or_404(self):
+        cases = [
+            ((None, {"sets": [], "words": [], "tombstones": [], "total": 0}), False),
+            ((404, {}), True),
+        ]
+        for response, is_404 in cases:
+            with self.subTest(is_404=is_404):
+                opener, _ = self._make_opener([response])
+                progress = []
+                result = sync.pull_archived_all(
+                    "https://app.example.com/", "tok", opener=opener,
+                    on_progress=lambda done, total: progress.append((done, total)),
+                )
+                self.assertEqual(progress, [])
+                self.assertEqual(result is None, is_404)
+
+    def test_pull_archived_all_missing_total_uses_accumulated_words(self):
+        payload = {
+            "sets": [], "words": [{"id": "w1"}, {"id": "w2"}],
+            "tombstones": [{"entryId": "t1"}],
+        }
+        opener, _ = self._make_opener([(None, payload)])
+        progress = []
+        result = sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(2, 3)])
+        self.assertIsNone(result["total"])
+
+    def test_pull_archived_all_does_not_report_later_empty_page(self):
+        page1 = {
+            "sets": [], "words": [{"id": "w1"}],
+            "tombstones": [], "total": 2,
+        }
+        page2 = {
+            "sets": [], "words": [],
+            "tombstones": [{"entryId": "t1"}], "total": 2,
+        }
+        opener, _ = self._make_opener([(None, page1), (None, page2)])
+        progress = []
+        sync.pull_archived_all(
+            "https://app.example.com/", "tok", opener=opener, page_size=1,
+            on_progress=lambda done, total: progress.append((done, total)),
+        )
+        self.assertEqual(progress, [(1, 2)])
 
 
 # anki-archive-sync (plan task 3): collection operation helpers
@@ -3642,6 +4047,93 @@ class SyncAllArchiveTests(unittest.TestCase):
         self.assertEqual(updated_fields["Word"], "der Hausarzt")
         self.assertEqual(updated_fields["Translation"], "family doctor")
         self.assertEqual(result["archive"]["unsuspended"], 1)
+
+    def test_archive_progress_completion_follows_local_processing(self):
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "g2", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        opener, _ = _router(_standard_routes(archived=archived_payload))
+        col = FakeCollection()
+        events = []
+
+        def on_progress(done, total, label):
+            if label != sync.PHASE_ARCHIVE:
+                return
+            g1 = next((n for n in col.notes if "ga_g1" in n.tags), None)
+            g2_present = any("ga_g2" in n.tags for n in col.notes)
+            g1_suspended = bool(g1 and any(card.suspended for card in g1.cards()))
+            events.append((done, total, g1_suspended, g2_present))
+
+        result = sync.sync_all(
+            col, "https://app.example.com", "t", opener=opener,
+            on_progress=on_progress,
+        )
+        self.assertEqual([(event[0], event[1]) for event in events], [(1, 2), (2, 2)])
+        self.assertFalse(events[0][2])
+        self.assertTrue(events[0][3])
+        self.assertTrue(events[1][2])
+        self.assertFalse(events[1][3])
+        self.assertEqual(result["archive"]["suspended"], 1)
+        self.assertEqual(result["archive"]["deleted"], 1)
+
+    def test_archive_progress_tombstone_only_completion(self):
+        archived_payload = {
+            "sets": [], "words": [],
+            "tombstones": [{"entryId": "g1", "scope": "global", "deletedAt": 1234}],
+            "total": 0,
+        }
+        opener, _ = _router(_standard_routes(archived=archived_payload))
+        events = []
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_ARCHIVE else None,
+        )
+        self.assertEqual(events, [(0, 1), (1, 1)])
+        self.assertEqual(result["archive"]["deleted"], 1)
+
+    def test_archive_progress_empty_and_404_emit_nothing(self):
+        for archived in [
+            {"sets": [], "words": [], "tombstones": [], "total": 0},
+            None,
+        ]:
+            with self.subTest(archived=archived):
+                opener, _ = _router(_standard_routes(archived=archived))
+                events = []
+                sync.sync_all(
+                    FakeCollection(), "https://app.example.com", "t", opener=opener,
+                    on_progress=lambda done, total, label: events.append((done, total))
+                    if label == sync.PHASE_ARCHIVE else None,
+                )
+                self.assertEqual(events, [])
+
+    def test_archive_progress_partial_payload_is_not_forced_complete(self):
+        page1 = {
+            "sets": [], "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [], "total": 3,
+        }
+        page2 = {"sets": [], "words": [], "tombstones": [], "total": 3}
+
+        def archived_handler(req):
+            payload = page1 if "offset=0" in req.full_url else page2
+            return FakeRes(json.dumps(payload).encode())
+
+        routes = [
+            (key, archived_handler if key == "/api/anki-sync/archived" else handler)
+            for key, handler in _standard_routes()
+        ]
+        opener, _ = _router(routes)
+        events = []
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_ARCHIVE else None,
+        )
+        self.assertEqual(events, [(1, 3), (1, 3)])
+        self.assertEqual(result["archive"]["suspended"], 1)
 
 
 # anki-archive-sync (plan task 7): result_message() archive counts display
