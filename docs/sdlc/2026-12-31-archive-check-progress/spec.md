@@ -1,4 +1,4 @@
-# Spec: Archive-check progress during Anki sync
+# Spec: Counter-based progress during Anki sync
 
 From: `intent.md` (2026-12-31) · Status: draft
 
@@ -22,18 +22,26 @@ with Pass/Fail and evidence.
   **When** the sync handles that response, **Then** no archive progress
   indicator is shown, the existing fallback is preserved, sync continues, the
   archive result remains zeroed, and no archive failure is invented.
-- AC4 — **Given** the archive check has finished, **When** the audio phase
-  starts, **Then** the existing audio phase behavior, labels, counts, and
-  result shape remain unchanged in this change; adding counter-based progress
-  to audio is a separate scope decision.
-- AC5 — **Given** archived words, restored notes, or tombstones are present,
+- AC4 — **Given** legacy data exists and a migration work count has been
+  defined, **When** migration starts and runs, **Then** the sync emits
+  migration-specific count-based progress before and during migration without
+  changing migration behavior.
+- AC5 — **Given** no legacy data exists, **When** a sync runs, **Then** no
+  migration progress label is emitted and the existing clean-sync flow is
+  preserved.
+- AC6 — **Given** audio work is pending and its total is known, **When** the
+  audio phase requests or writes audio, **Then** the sync emits
+  audio-specific count-based progress before each audio request and during
+  audio writes, while preserving existing audio requests, retries, and
+  results.
+- AC7 — **Given** archived words, restored notes, or tombstones are present,
   **When** a sync runs, **Then** the existing suspend, unsuspend, and approved
   global-deletion behavior and unique archived-note count remain unchanged.
-- AC6 — **Given** the archive phase reports progress, **When** its label is
+- AC8 — **Given** any sync phase reports progress, **When** its label is
   rendered by the add-on, **Then** the label is escaped, contains no bearer
   token or server error details, and is delivered through the existing
   main-thread progress path.
-- AC7 — **Given** the archive endpoint returns multiple pages or an empty
+- AC9 — **Given** the archive endpoint returns multiple pages or an empty
   payload, **When** the archive check runs, **Then** the existing paging and
   archive-processing behavior is preserved while count-based progress events
   do not duplicate or drop archive entries. An empty payload has no archive
@@ -50,26 +58,34 @@ Mapped to exact existing files.
 - Emit archive-phase progress only when archive data is returned; preserve
   the existing archive HTTP functions, paging semantics, response shape,
   authentication, error handling, and 404 fallback — `sync.py`.
+- Add count-based migration progress through the existing `PHASE_MIGRATION`
+  callback path, using the migration work-count model resolved from the open
+  technical question; do not change migration operations — `sync.py`
+  (`sync_all()` and `migrate_collection()`).
+- Emit audio progress with the existing `audio_done`/`audio_total` values
+  before each audio request and during audio writes; preserve audio retries,
+  errors, media writes, and result fields — `sync.py` (`sync_all()` and
+  `sync_audio()`).
 - Preserve archive collection mutations and result fields; only progress
   reporting may change — `sync.py` (`apply_archive_signal()` and
   `unsuspend_restored()`).
-- Render the count-based archive label through the existing progress dialog
-  and main-thread callback, retaining HTML escaping and the existing
+- Render migration, archive, and audio labels through the existing progress
+  dialog and main-thread callback, retaining HTML escaping and the existing
   `done`/`total` values — `__init__.py` (`update_dialog()` and the existing
   `QProgressDialog` path).
-- Ensure the progress dialog remains available across the notes → archive →
-  audio phase transition; any Qt auto-close behavior must be verified rather
-  than assumed — `__init__.py`.
+- Accept Qt automatic close/reset behavior; no change to `setAutoClose()` or
+  `setAutoReset()` is required — `__init__.py`.
 - Record the repo-wide counter-based sync progress convention — `AGENTS.md`.
 - Add fake-opener/collection tests for count-based event ordering and values,
-  the archive label, no indicator on 404 or empty payload, paged payloads, and
-  preservation of existing archive results — `tests/test_sync.py` (the existing
-  archive and progress test classes).
-- Extend the local real-Anki regression check with archive-phase progress
-  evidence where the harness can observe it; do not treat fake-collection
-  tests as a manual GUI smoke test — `tools/anki-addon-check/sync_check.py`.
+  migration and audio labels, no archive indicator on 404 or empty payload,
+  paged payloads, and preservation of existing behavior — `tests/test_sync.py`
+  (the existing migration, progress, audio, and archive test classes).
+- Extend the local real-Anki regression check with migration, archive, and
+  audio progress evidence where the harness can observe it; do not treat
+  fake-collection tests as a manual GUI smoke test —
+  `tools/anki-addon-check/sync_check.py`.
 - No changes are required to `dialog.py`, `config.json`, `manifest.json`,
-  `build.sh`, or `.github/workflows/ci.yml` for the archive-only implementation.
+  `build.sh`, or `.github/workflows/ci.yml`.
 
 ## API changes
 
@@ -91,8 +107,8 @@ Mapped to exact existing files.
   `mw.taskman.run_on_main`.
 - The existing public archive APIs (`col.sched.suspend_cards()`,
   `col.sched.unsuspend_cards()`, and `col.remove_notes()`) are unchanged.
-- The progress dialog must not be closed or hidden between the notes, archive,
-  and audio phases merely because a phase boundary occurs.
+- Qt automatic close/reset behavior is accepted. The add-on does not need to
+  disable `autoClose` or `autoReset` for this change.
 
 ## Build and packaging impact
 
@@ -107,8 +123,8 @@ Mapped to exact existing files.
 - Bearer-token handling and HTTPS enforcement are unchanged; the token is
   never logged or included in progress labels or error messages.
 - Existing response validation and entry-ID sanitization remain unchanged.
-- The archive phase label is fixed add-on text; any dynamic text must continue
-  to be HTML-escaped.
+- Phase labels are fixed add-on text; any dynamic text must continue to be
+  HTML-escaped.
 
 ## Edge cases
 
@@ -120,45 +136,45 @@ Mapped to exact existing files.
   accumulated `words` semantics while reporting retrieved/total counts.
 - Archive request failure: retain the existing non-fatal failure recording and
   continue to audio; token errors must still propagate.
-- Notes-phase 100% transition: the archive indicator must not be lost because
-  the dialog automatically closes or resets.
+- Clean collection: emit no migration label and preserve the existing flow.
+- No pending audio work: make no audio request and invent no audio progress.
+- Migration without a meaningful existing count: use the agreed count model
+  from the open technical question rather than leaving an unexplained pause.
+- Qt automatic close/reset at 100%: accepted; no special add-on handling is
+  required.
 
 ## Flagged concerns
 
-- The new `AGENTS.md` convention says all Anki sync actions should use
-  counter-based progress, while this change's intent currently excludes the
-  audio phase. The owner must decide whether audio and migration progress are
-  part of this change or separate follow-ups.
-- Qt's `QProgressDialog` defaults `autoReset` and `autoClose` to true. Reaching
-  the maximum can reset and hide the dialog; this may explain the blank
-  transition. Disabling both behaviors would keep the dialog open, but the
-  actual GUI behavior still needs verification.
+- Migration does not currently have a single obvious work count. The counter's
+  `total` must be defined before implementation; using an arbitrary count
+  would make the progress misleading.
 
 ## Open technical questions
 
-1. Does the repo-wide counter-based convention require this change to also
-   update the audio and migration phases, or are those separate follow-ups?
-2. Does the existing Qt progress dialog auto-close at the notes-phase 100%
-   transition, and should both auto-reset and auto-close be disabled to keep
-   the archive indicator visible?
+1. What concrete work items should form the migration counter's `total` (for
+   example legacy decks, notes, media files, or migration steps), and can that
+   total be computed without changing migration behavior?
 
 ## Resolved decisions
 
-1. Archive progress is count-based (`done`/`total`), not indeterminate.
+1. Archive, audio, and migration progress are included; all use count-based
+   `done`/`total` progress when work is counted.
 2. The archive indicator is shown only when archive data is returned; 404 and
    empty-payload cases do not show it.
+3. Qt automatic close/reset behavior is accepted; disabling it is not required.
 
 ## Traceability check
 
-- The intent's unexplained archive-check pause maps to AC1–AC2 and the
-  `sync.py`/`__init__.py` progress requirements.
-- The requested count-based indicator maps to AC1, AC2, AC6, and AC7.
-- The intent's 404 decision maps to AC3 and the no-indicator edge cases.
-- The intent's archive-behavior constraints map to AC5 and the unchanged
+- The intent's unexplained archive-check pause maps to AC1–AC3 and the
+  `sync.py`/`__init__.py` archive progress requirements.
+- The expanded counter-based requirement maps to AC4–AC6 and the migration,
+  archive, and audio technical requirements.
+- The intent's archive-behavior constraints map to AC7 and the unchanged
   API/result requirements.
-- The intent's audio exclusion maps to AC4, with the repo-wide convention
-  explicitly flagged for a scope decision.
-- The intent's testing and real-Anki constraints map to AC7 and the test and
+- The intent's testing and real-Anki constraints map to AC9 and the test and
   `tools/anki-addon-check/sync_check.py` requirements.
-- The new `AGENTS.md` rule is recorded in Technical requirements and its
-  broader scope is flagged rather than silently implemented.
+- The new `AGENTS.md` rule is recorded in Technical requirements and now
+  explicitly includes migration and audio.
+- Qt auto-close is recorded as an accepted decision, not an unresolved
+  requirement.
+- The migration counting model remains an explicit open technical question.
