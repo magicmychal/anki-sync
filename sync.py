@@ -1455,11 +1455,25 @@ def _legacy_media_filenames(col):
     )
 
 
+def _deck_name_id_pairs(entries):
+    """Normalize native DeckNameId objects and legacy tuple pairs."""
+    pairs = []
+    for entry in entries:
+        if isinstance(entry, (tuple, list)):
+            name, deck_id = entry
+        else:
+            name, deck_id = entry.name, entry.id
+        pairs.append((name, deck_id))
+    return pairs
+
+
 def _legacy_deck_name_id_pairs(col):
     """Return ``(name, id)`` pairs for legacy decks using public APIs."""
     return [
         (name, deck_id)
-        for name, deck_id in col.decks.all_names_and_ids()
+        for name, deck_id in _deck_name_id_pairs(
+            col.decks.all_names_and_ids()
+        )
         if name.startswith(LEGACY_DECK_PREFIX)
     ]
 

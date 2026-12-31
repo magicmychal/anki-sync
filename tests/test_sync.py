@@ -194,12 +194,21 @@ class FakeModels:
         self._sync_name_keys()
 
 
+class FakeDeckNameId:
+    """Non-iterable DeckNameId-shaped result used by compatibility tests."""
+
+    def __init__(self, name, deck_id):
+        self.name = name
+        self.id = deck_id
+
+
 class FakeDecks:
     def __init__(self):
         self.names = {}
         self.types = {}
         self.rename_calls = []
         self.remove_calls = []
+        self.object_results = False
         self._col = None
 
     def id(self, name):
@@ -217,6 +226,11 @@ class FakeDecks:
         return {"id": deck_id, "name": name, "type": self.types.get(deck_id, 0)}
 
     def all_names_and_ids(self):
+        if self.object_results:
+            return [
+                FakeDeckNameId(name, deck_id)
+                for name, deck_id in self.names.items()
+            ]
         return list(self.names.items())
 
     def _resolve_id(self, deck_or_id):
@@ -467,6 +481,36 @@ class LegacyDetectionTests(unittest.TestCase):
             sync._legacy_deck_name_id_pairs(col),
             [("Language Skill Up::German", deck_id)],
         )
+
+    def test_legacy_deck_is_detected_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        deck_id = col.decks.id("Language Skill Up::German")
+        self.assertTrue(sync.has_legacy_data(col))
+        self.assertEqual(
+            sync._legacy_deck_name_id_pairs(col),
+            [("Language Skill Up::German", deck_id)],
+        )
+
+    def test_deck_name_id_pairs_accept_mixed_and_empty_results(self):
+        entries = [
+            FakeDeckNameId("Language Skill Up::German", 1),
+            ("Other::Deck", 2),
+        ]
+        self.assertEqual(
+            sync._deck_name_id_pairs(entries),
+            [("Language Skill Up::German", 1), ("Other::Deck", 2)],
+        )
+        self.assertEqual(sync._deck_name_id_pairs([]), [])
+
+    def test_clean_collection_with_object_results_has_no_legacy_data(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        self.assertEqual(
+            sync._deck_name_id_pairs(col.decks.all_names_and_ids()), []
+        )
+        self.assertFalse(sync.has_legacy_data(col))
+        self.assertEqual(sync._legacy_deck_name_id_pairs(col), [])
 
     def test_legacy_tag_is_detected(self):
         col = FakeCollection()
