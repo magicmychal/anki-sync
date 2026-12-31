@@ -1,6 +1,6 @@
 # Plan: DeckNameId compatibility during sync
 
-Status: draft
+Status: approved
 
 Branch for all implementation commits: `fix/deck-name-id-compat` (the current
 bug-fix branch; folder slug `deck-name-id-compat`). Do not replace it with a
