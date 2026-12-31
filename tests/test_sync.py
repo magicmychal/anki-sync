@@ -1793,6 +1793,32 @@ class MigrationProgressTests(unittest.TestCase):
         labels = [label for kind, label in events if kind == "progress"]
         self.assertLess(labels.index(sync.PHASE_MIGRATION), labels.index(sync.PHASE_NOTES))
 
+    def test_clean_sync_with_object_results_matches_tuple_flow(self):
+        tuple_col = FakeCollection()
+        object_col = FakeCollection()
+        object_col.decks.object_results = True
+
+        tuple_events, tuple_result = self._run_with_events(tuple_col)
+        object_events, object_result = self._run_with_events(object_col)
+
+        self.assertEqual(object_result, tuple_result)
+        self.assertEqual(object_events, tuple_events)
+        labels = [label for kind, label in object_events if kind == "progress"]
+        self.assertNotIn(sync.PHASE_MIGRATION, labels)
+
+    def test_legacy_sync_with_object_results_emits_migration_label(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        col.decks.id("Language Skill Up::German")
+
+        events, result = self._run_with_events(col)
+
+        migration_index = events.index(("migration", None))
+        self.assertEqual(events[0], ("progress", sync.PHASE_MIGRATION))
+        self.assertEqual(events[migration_index - 1], ("progress", sync.PHASE_MIGRATION))
+        self.assertEqual(result["failures"], [])
+        self.assertEqual(len(result["decks"]), 1)
+
     def test_blocked_deck_is_reported_in_sync_result(self):
         col = FakeCollection()
         old_parent = "Language Skill Up::German"

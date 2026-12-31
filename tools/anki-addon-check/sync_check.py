@@ -248,6 +248,8 @@ def main() -> None:
         url = req.full_url
         if "/api/anki-sync/sets" in url:
             return FakeRes(json.dumps({"sets": []}).encode())
+        if "/api/anki-sync/archived" in url:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"{}"))
         if "/api/anki-sync/glossary" in url:
             if "audio=0" not in url:
                 fail("the notes phase must ask for text only (?audio=0 in %r)" % url)
@@ -319,6 +321,8 @@ def main() -> None:
     old8 = "Language Skill Up::German::Legacy"
     new8 = "genau.academy::German::Legacy"
     note8 = add_note_to_deck(col8, sync, old8, "legacy_rename", "der Legacy")
+    if not sync.has_legacy_data(col8):
+        fail("legacy deck was not detected before migration")
     sync.migrate_decks(col8)
     if col8.decks.by_name(old8) is not None or col8.decks.by_name(new8) is None:
         fail("legacy deck was not renamed to %r" % new8)

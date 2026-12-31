@@ -206,6 +206,10 @@ filtered-descendant tests unchanged; they must continue to pass.
   calling `sync.migrate_decks(col8)`, then retain the existing rename,
   note-preservation, and card-placement assertions. Cases 9 and 10 continue to
   exercise real target-collision merge and approved fallback behavior.
+- Divergence recorded for this task: the real-check `two_phase_opener` returns
+  404 for `/api/anki-sync/archived`, matching `_standard_routes()` and the
+  existing old-server fallback. This keeps the pre-existing archive phase from
+  failing the regression harness before case 8; it does not change sync code.
 
 **Verify**
 
