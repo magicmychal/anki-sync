@@ -317,5 +317,29 @@ stale-ID/filtered-deck safety tests plus real collection case 10.
 
 ## Done vs plan
 
-Pending implementation. This section will be updated with actual commits,
-verification results, divergences, and any checks left pending.
+- **Task 1 — implemented as planned (`8483f89`).** Added the non-iterable
+  fake `DeckNameId`, opt-in object results, the dual-shape normalizer, and
+  legacy-detection coverage. RED: 3 new tests failed with the expected missing
+  helper/unpacking errors. GREEN: 10 targeted tests and 212 full-suite tests.
+- **Task 2 — implemented as planned (`be7533d`).** Normalized filtered
+  descendant enumeration without changing rename/merge/fallback logic. RED:
+  2 object-mode protection tests failed. GREEN: 15 targeted tests and 214
+  full-suite tests.
+- **Task 3 — implemented as planned (`03973b7`).** Normalized the child-deck
+  guard and added the stale-ID preservation control. RED: the child-guard test
+  failed with the expected unpacking error; the stale-ID control remained
+  green. GREEN: 17 targeted tests and 216 full-suite tests.
+- **Task 4 — implemented with one recorded harness divergence (`45b3ad4`).**
+  Added clean/legacy object-mode sync comparisons and the real-Anki case 8
+  legacy-detection assertion. The real-check opener now returns 404 for the
+  existing archived endpoint, matching the unit-test routes; no sync behavior
+  changed for that divergence. GREEN: 6 targeted tests, 218 full-suite tests,
+  and `ALL OK` on official Anki 26.11.
+- **Task 5 — verification recorded (`validation.md`, this commit).** The
+  development requirements installed cleanly, the final unit suite passed 218
+  tests, and the package build passed with six root files,
+  `human_version: 1.6.1`, `min_point_version: 50`, and the normalizer present.
+  All ten separate official-wheel real-Anki checks exited 0 with `ALL OK`.
+  Acceptance criteria and the security checklist are mapped in `validation.md`.
+  The interactive manual smoke test remains **Pending**, so the validation
+  document stays `Status: draft` and no release was made.
