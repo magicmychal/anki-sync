@@ -1369,6 +1369,16 @@ class ProgressTracker:
 PHASE_NOTES = "Writing notes…"
 PHASE_AUDIO = "Generating audio…"
 PHASE_MIGRATION = "Migration in progress…"
+PHASE_ARCHIVE = "Checking archive changes…"
+
+
+def _progress_unit(label):
+    """Return the counter unit used by the progress dialog for a phase."""
+    if label == PHASE_MIGRATION:
+        return "phases"
+    if label == PHASE_ARCHIVE:
+        return "entries"
+    return "cards"
 
 
 def _phase(on_progress, label):

@@ -2854,6 +2854,22 @@ class ProgressTrackerTests(unittest.TestCase):
         self.assertIsNone(tracker._extract_deck(""))
 
 
+class ProgressUnitTests(unittest.TestCase):
+    def test_progress_unit_matches_phase(self):
+        self.assertEqual(sync.PHASE_ARCHIVE, "Checking archive changes…")
+        cases = [
+            (sync.PHASE_MIGRATION, "phases"),
+            (sync.PHASE_ARCHIVE, "entries"),
+            (sync.PHASE_NOTES, "cards"),
+            (sync.PHASE_AUDIO, "cards"),
+            ("Downloading Travel…", "cards"),
+            (None, "cards"),
+        ]
+        for label, expected in cases:
+            with self.subTest(label=label):
+                self.assertEqual(sync._progress_unit(label), expected)
+
+
 # --- security hardening 2026-12-27: findings F-1/F-2/F-3 + HTTPS enforcement ---
 
 
