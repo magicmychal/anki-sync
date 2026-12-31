@@ -345,5 +345,5 @@ full suite is trusted.
 - Task 6 — as planned (`32dbee0`).
 - Task 7 — as planned (`e3b6979`); the real-Anki harness passed on 2.1.50,
   26.09.5, and 26.11.
-- Task 8 — verification in progress; final automated and manual GUI evidence
-  will be recorded in `validation.md`.
+- Task 8 — automated portion as planned; the manual GUI smoke test remains
+  pending; see `validation.md`.
