@@ -67,10 +67,17 @@ Mapped to exact existing files. Exact reverse-API and state-transition design
 points that cannot be determined yet are listed under Open technical
 questions rather than guessed here.
 
-- Add public-Anki card/note inspection needed to determine suspension state
-  and manual transitions, and integrate it with the existing sync/archive
-  flow — `sync.py` (`sync_all()`, `apply_archive_signal()`,
-  `unsuspend_restored()`, and the existing card helpers).
+- Add public-Anki card/note inspection needed to determine suspension state,
+  and integrate it with the existing sync/archive flow — `sync.py`
+  (`sync_all()`, `apply_archive_signal()`, `unsuspend_restored()`, and the
+  existing card helpers).
+- Track manual Anki archive/restore transitions with a note tag, keeping its
+  lifecycle distinct from the existing `ga_arch_suspended` marker; research
+  will define the exact tag schema and transition rules — `sync.py`,
+  `tests/test_sync.py`.
+- Map personal-set reverse signals using the set-named deck and the set
+  identity already available during sync; research must handle renamed decks
+  and legacy notes without changing note-shape parity — `sync.py`.
 - Add the add-on HTTP operation(s) for app archive/restore signals, using the
   existing bearer-token header, HTTPS URL validation, entry-id validation,
   and established HTTP error mapping — `sync.py` (the HTTP client section).
@@ -160,26 +167,30 @@ questions rather than guessed here.
   entry. The implementation must resolve this as an explicit manual-action
   override and update the old regression expectation; it cannot satisfy both
   behaviors for the same event.
-- The current archive phase applies the archived payload before restore
-  processing in `sync_all()`. A reverse restore performed without considering
-  that payload can be undone on the next sync; ordering and stale-signal
-  handling require research.
-- Existing note tags identify an entry but do not explicitly identify whether
-  it is global or set-scoped. The mapping must be solved without breaking
-  note-shape parity or legacy notes.
+- The current `sync_all()` order is notes → `apply_archive_signal()` →
+  `unsuspend_restored()` → audio. If a user manually unsuspends an archived
+  note, `apply_archive_signal()` can suspend it again before reverse restore
+  logic runs. Research must define ordering and tag handling so a manual
+  restore wins over the stale archived payload.
+- Existing entry tags do not explicitly identify global versus set scope.
+  Set decks are named from sanitized set names, but names are user-renameable
+  and the sync already has set ids; research must choose a safe mapping without
+  breaking note-shape parity or legacy notes.
 
 ## Open technical questions
 
-1. Which public Anki 2.1.50+ API/property reads card suspension state, and how
-   should the fake collection model it faithfully?
-2. How can the add-on distinguish manual card-state transitions from its own
-   suspension/restore operations across sync runs, including initial sync and
-   the existing `ga_arch_suspended` tag?
-3. How should each note be mapped to global versus personal-set ownership,
-   including legacy notes and duplicate/missing notes?
-4. What exact bearer-token API contract should the server expose for reverse
-   archive/restore operations, including batching, responses, and partial
-   failures?
-5. How should reverse processing be ordered with `apply_archive_signal()` and
+1. Research and choose the best public Anki 2.1.50+ API/property for reading
+   card suspension state, and make the fake collection model it faithfully.
+2. Define the exact manual-transition tag schema and lifecycle, including
+   initial sync, partial multi-card states, and interaction with the existing
+   `ga_arch_suspended` tag.
+3. Confirm the set-name/deck mapping (`genau.academy::<Language>::<sanitized
+   set name>`) and define safe handling for renamed decks, legacy notes, and
+   cases where the existing `set_id` is available.
+4. Define the bearer-token API contract for reverse archive/restore
+   operations. The existing browser routes use session authentication, so a
+   new token-authenticated write path is required; research must settle its
+   path, body, response, batching, and partial-failure behavior.
+5. Research reverse processing order with `apply_archive_signal()` and
    `unsuspend_restored()` so a manual restore is not overwritten by a stale
-   archived payload?
+   archived payload.
