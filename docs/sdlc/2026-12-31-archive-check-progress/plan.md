@@ -1,6 +1,6 @@
 # Plan: Counter-based progress during Anki sync
 
-Status: draft
+Status: approved
 
 Branch: `fix/deck-name-id-compat` (the active branch; do not switch branches
 for this plan)
