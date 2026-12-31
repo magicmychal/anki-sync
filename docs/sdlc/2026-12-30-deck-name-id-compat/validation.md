@@ -2,7 +2,7 @@
 
 Status: draft
 
-From: `plan.md`, `spec.md`, and `research.md` (all approved)  
+From: `plan.md`, `spec.md`, and `research.md` (all approved)
 Branch: `fix/deck-name-id-compat`
 
 ## Verification ladder
