@@ -2550,6 +2550,91 @@ class NotesFirstSyncAllTests(unittest.TestCase):
         self.assertEqual(calls, [{"ids": ["g1"]}, {"ids": ["wa1"], "set": "s1"}])
         self.assertEqual(len(col.notes), 2)
 
+    def test_audio_progress_precedes_request_and_ends_at_total(self):
+        events = []
+        audio_handler = _audio_ok()
+
+        def recording_audio(req):
+            events.append(("request", None, None))
+            return audio_handler(req)
+
+        routes = self._routes(
+            sets=[],
+            audio=recording_audio,
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt"), ("g2", "das Brot")])),
+        )
+        opener, _ = _router(routes)
+
+        def on_progress(done, total, label):
+            if label == sync.PHASE_AUDIO:
+                events.append(("progress", done, total))
+
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=on_progress,
+        )
+        self.assertEqual(result["failures"], [])
+        first_request = next(i for i, event in enumerate(events) if event[0] == "request")
+        first_progress = next(i for i, event in enumerate(events) if event[0] == "progress")
+        self.assertLess(first_progress, first_request)
+        progress_values = [(event[1], event[2]) for event in events if event[0] == "progress"]
+        self.assertEqual(progress_values, sorted(progress_values))
+        self.assertEqual(progress_values[-1], (2, 2))
+
+    def test_audio_progress_precedes_retry_attempts(self):
+        events = []
+        audio_calls = []
+
+        def flaky_audio(req):
+            audio_calls.append(req)
+            events.append(("request", len(audio_calls), None))
+            if len(audio_calls) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 500, "err", {}, io.BytesIO(b"{}"),
+                )
+            return _audio_ok()(req)
+
+        routes = self._routes(
+            sets=[],
+            audio=flaky_audio,
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])),
+        )
+        opener, _ = _router(routes)
+
+        def on_progress(done, total, label):
+            if label == sync.PHASE_AUDIO:
+                events.append(("progress", done, total))
+
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=on_progress,
+        )
+        self.assertEqual(len(audio_calls), 2)
+        self.assertEqual(result["failures"], [])
+        self.assertEqual([event[0] for event in events[:4]],
+                         ["progress", "request", "progress", "request"])
+        self.assertEqual(events[0][1], 0)
+        self.assertEqual(events[2][1], 0)
+
+    def test_unchanged_resync_emits_no_audio_progress(self):
+        routes = self._routes(
+            sets=[],
+            audio=_audio_ok(),
+            glossary=_ok(_sentences_page(GLOBAL_DECK, [("g1", "der Arzt")])),
+        )
+        opener, calls = _router(routes)
+        col = FakeCollection()
+        sync.sync_all(col, "https://app.example.com", "t", opener=opener)
+        calls.clear()
+        events = []
+        sync.sync_all(
+            col, "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_AUDIO else None,
+        )
+        self.assertEqual(events, [])
+        self.assertFalse(any("/api/anki-sync/audio" in url for url in calls))
+
     def test_progress_reports_both_phases_with_cumulative_values(self):
         seen = []
         routes = self._routes(

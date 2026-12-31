@@ -1920,10 +1920,14 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         item["result"]["audio_written"] = 0
         for start in range(0, len(ids), AUDIO_BATCH):
             chunk = ids[start:start + AUDIO_BATCH]
-            audio_map, err = _retry_once(lambda: pull_audio(
-                server_url, token, chunk, timeout=timeout, opener=opener,
-                addon_version=addon_version, set_id=item["set_id"], speed=speed, force=force,
-            ))
+            def pull_audio_chunk():
+                emit(audio_done, audio_total, PHASE_AUDIO)
+                return pull_audio(
+                    server_url, token, chunk, timeout=timeout, opener=opener,
+                    addon_version=addon_version, set_id=item["set_id"], speed=speed, force=force,
+                )
+
+            audio_map, err = _retry_once(pull_audio_chunk)
             if err is not None:
                 # The notes are already in Anki; report the audio and move on.
                 failures.append({"deck": deck_name, "error": str(err)})
