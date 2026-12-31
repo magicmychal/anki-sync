@@ -1,6 +1,6 @@
 # Spec: Support current Anki deck-enumeration results during sync
 
-From: `intent.md` (2026-12-30, approved) · Status: draft
+From: `intent.md` (2026-12-30, approved) · Status: approved
 
 ## Acceptance criteria
 
