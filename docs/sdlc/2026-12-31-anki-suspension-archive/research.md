@@ -1,6 +1,6 @@
 # Research: Manual Anki suspension archive/restore
 
-Status: draft
+Status: approved
 
 From: approved `spec.md` (2026-12-31). Each ADR resolves one open technical
 question. Repository observations below were read in this session; external
