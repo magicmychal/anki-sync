@@ -1731,13 +1731,8 @@ def migrate_decks(col):
     return issues
 
 
-def migrate_notes_and_media(col):
-    """Migrate legacy note tags, Audio references, and media files.
-
-    Media migration uses only the Anki 2.1.50 public surface: ``media.dir()``
-    for stdlib reads and ``media.write_data()`` for the destination. Old files
-    are retained, and an existing destination is never overwritten.
-    """
+def migrate_notes(col):
+    """Migrate legacy note tags and Audio references."""
     for nid in col.find_notes("tag:lls_*"):
         note = col.get_note(nid)
         new_tags = []
@@ -1751,6 +1746,12 @@ def migrate_notes_and_media(col):
             note["Audio"] = re.sub(r"(?i)(\[sound:)lls_", r"\1ga_", note["Audio"])
         col.update_note(note)
 
+
+def migrate_media(col):
+    """Migrate legacy media files using the public Anki 2.1.50 surface.
+
+    Old files are retained, and an existing destination is never overwritten.
+    """
     media_dir = col.media.dir()
     for filename in _legacy_media_filenames(col):
         new_filename = "ga_" + filename[4:]
@@ -1762,6 +1763,12 @@ def migrate_notes_and_media(col):
             data = f.read()
         col.media.write_data(new_filename, data)
         # The old file is deliberately retained per the never-delete rule.
+
+
+def migrate_notes_and_media(col):
+    """Compatibility wrapper for the original combined migration operation."""
+    migrate_notes(col)
+    migrate_media(col)
 
 
 def migrate_collection(col):

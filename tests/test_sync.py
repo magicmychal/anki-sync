@@ -622,6 +622,19 @@ class MediaMigrationTests(unittest.TestCase):
         self.assertEqual(delegate.files["ga_w1.mp3"], b"old audio")
         self.assertEqual(delegate.files["lls_w1.mp3"], b"old audio")
 
+    def test_migrate_notes_and_media_wrapper_preserves_order(self):
+        col = FakeCollection()
+        calls = []
+        with mock.patch.object(
+            sync, "migrate_notes", create=True,
+            side_effect=lambda _col: calls.append("notes"),
+        ), mock.patch.object(
+            sync, "migrate_media", create=True,
+            side_effect=lambda _col: calls.append("media"),
+        ):
+            sync.migrate_notes_and_media(col)
+        self.assertEqual(calls, ["notes", "media"])
+
 
 class SyncCoreTests(unittest.TestCase):
     def test_note_shape_matches_apkg_export(self):
