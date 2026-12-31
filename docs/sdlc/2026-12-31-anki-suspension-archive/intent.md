@@ -1,6 +1,6 @@
 # Intent: Propagate manual Anki suspension to the app archive
 
-Author: Michal Pawlicki · Date: 2026-12-31 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-31 · Status: approved
 
 ## Problem
 
