@@ -1,6 +1,6 @@
 # Research: DeckNameId compatibility for Anki sync
 
-Status: draft
+Status: approved
 
 From: `spec.md` (2026-12-30, approved) · One ADR per open technical question.
 Every external API/version claim below links to a source opened and checked in
