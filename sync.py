@@ -1771,11 +1771,24 @@ def migrate_notes_and_media(col):
     migrate_media(col)
 
 
-def migrate_collection(col):
-    """Run all migrations and return structured migration issues."""
+def migrate_collection(col, on_progress=None):
+    """Run all migrations and return structured migration issues.
+
+    The optional callback reports the four fixed phases after each successful
+    phase: notetype, decks, notes, and media.
+    """
     migrate_notetype(col)
+    if on_progress is not None:
+        on_progress(1, 4)
     issues = migrate_decks(col)
-    migrate_notes_and_media(col)
+    if on_progress is not None:
+        on_progress(2, 4)
+    migrate_notes(col)
+    if on_progress is not None:
+        on_progress(3, 4)
+    migrate_media(col)
+    if on_progress is not None:
+        on_progress(4, 4)
     return issues
 
 
@@ -1818,11 +1831,17 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
         if on_progress:
             on_progress(done, max(total, 1), label)
 
-    # Detect legacy data read-only before migration. The label is emitted only
-    # for legacy collections and remains in place until migration returns.
-    if has_legacy_data(col):
-        emit(0, max(notes_total, 1), PHASE_MIGRATION)
-    migration_issues = migrate_collection(col)
+    # Detect legacy data read-only before migration. The four-phase label is
+    # emitted only for legacy collections with a progress caller.
+    legacy_data = has_legacy_data(col)
+    if legacy_data and on_progress is not None:
+        emit(0, 4, PHASE_MIGRATION)
+        migration_issues = migrate_collection(
+            col,
+            on_progress=lambda done, total: emit(done, total, PHASE_MIGRATION),
+        )
+    else:
+        migration_issues = migrate_collection(col)
     failures.extend(migration_issues or [])
 
     def notes_phase(label, set_id, pull):

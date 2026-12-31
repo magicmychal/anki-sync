@@ -1771,9 +1771,11 @@ class MigrationProgressTests(unittest.TestCase):
         events = []
         original_migrate = sync.migrate_collection
 
-        def wrapped_migrate(collection):
+        def wrapped_migrate(collection, on_progress=None):
             events.append(("migration", None))
-            return original_migrate(collection)
+            if on_progress is None:
+                return original_migrate(collection)
+            return original_migrate(collection, on_progress=on_progress)
 
         opener, _calls = _router(_standard_routes())
         with mock.patch.object(sync, "migrate_collection", new=wrapped_migrate):
@@ -1846,6 +1848,42 @@ class MigrationProgressTests(unittest.TestCase):
             failure["deck"] == old_parent and "filtered descendant" in failure["error"]
             for failure in result["failures"]
         ))
+
+    def test_migrate_collection_reports_four_phases(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events = []
+        sync.migrate_collection(
+            col, on_progress=lambda done, total: events.append((done, total)),
+        )
+        self.assertEqual(events, [(1, 4), (2, 4), (3, 4), (4, 4)])
+
+    def test_legacy_sync_emits_fixed_migration_counter(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events = []
+        opener, _ = _router(_standard_routes())
+        sync.sync_all(
+            col, "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_MIGRATION else None,
+        )
+        self.assertEqual(events, [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4)])
+
+    def test_migration_error_does_not_emit_final_phase(self):
+        col = FakeCollection()
+        col.decks.id("Language Skill Up::German")
+        events = []
+        opener, _ = _router(_standard_routes())
+        with mock.patch.object(sync, "migrate_media", side_effect=RuntimeError("media failed")):
+            with self.assertRaises(RuntimeError):
+                sync.sync_all(
+                    col, "https://app.example.com", "t", opener=opener,
+                    on_progress=lambda done, total, label: events.append((done, total))
+                    if label == sync.PHASE_MIGRATION else None,
+                )
+        self.assertEqual(events, [(0, 4), (1, 4), (2, 4), (3, 4)])
+        self.assertNotIn((4, 4), events)
 
 
 class DeckMigrationTests(unittest.TestCase):
