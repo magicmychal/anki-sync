@@ -1,6 +1,6 @@
 # Intent: Support current Anki deck-enumeration results during sync
 
-Author: Michal Pawlicki · Date: 2026-12-30 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-30 · Status: approved
 
 ## Problem
 
