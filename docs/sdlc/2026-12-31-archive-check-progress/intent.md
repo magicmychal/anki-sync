@@ -1,6 +1,6 @@
 # Intent: Show counter-based progress during Anki sync
 
-Author: Michal Pawlicki · Date: 2026-12-31 · Status: draft
+Author: Michal Pawlicki · Date: 2026-12-31 · Status: approved
 
 ## Problem
 
