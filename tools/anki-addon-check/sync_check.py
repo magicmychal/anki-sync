@@ -113,6 +113,7 @@ def main() -> None:
 
     try:
         from anki.collection import Collection
+        from anki.consts import QUEUE_TYPE_SUSPENDED
     except ImportError:
         fail("the official `anki` wheel is required — see README.md in this directory")
     import sync
@@ -236,6 +237,7 @@ def main() -> None:
     audio_calls = []
     notes_at_audio = []
     audio_failures = [0]
+    audio_timeline = []
 
     class FakeRes(io.BytesIO):
         def __enter__(self):
@@ -257,6 +259,7 @@ def main() -> None:
         if "/api/anki-sync/audio" in url:
             notes_at_audio.append(len(col6.find_notes("tag:ga_*")))
             body = json.loads(req.data.decode())
+            audio_timeline.append(("request", None))
             audio_calls.append(body)
             if audio_failures[0]:
                 audio_failures[0] -= 1
@@ -267,11 +270,26 @@ def main() -> None:
             ]}).encode())
         fail("unexpected url %r" % url)
 
-    sync.sync_all(col6, "https://app.example.com", "t", opener=two_phase_opener)
+    def record_audio_progress(done, total, label):
+        if label == sync.PHASE_AUDIO:
+            audio_timeline.append(("progress", done, total))
+
+    audio_timeline.clear()
+    sync.sync_all(
+        col6, "https://app.example.com", "t", opener=two_phase_opener,
+        on_progress=record_audio_progress,
+    )
     if notes_at_audio != [2]:
         fail("audio was requested before every note existed: %r" % (notes_at_audio,))
     if len(audio_calls) != 1 or sorted(audio_calls[0]["ids"]) != ["n1", "n2"]:
         fail("audio batches wrong: %r" % (audio_calls,))
+    request_indexes = [i for i, event in enumerate(audio_timeline) if event[0] == "request"]
+    progress_indexes = [i for i, event in enumerate(audio_timeline) if event[0] == "progress"]
+    if not request_indexes or not progress_indexes or progress_indexes[0] > request_indexes[0]:
+        fail("audio progress did not precede the first request: %r" % (audio_timeline,))
+    audio_progress = [event[1:] for event in audio_timeline if event[0] == "progress"]
+    if not audio_progress or audio_progress[-1] != (2, 2):
+        fail("final audio progress was not (2, 2): %r" % (audio_progress,))
     if len(col6.find_notes("tag:ga_*")) != 2:
         fail("expected two notes after the sync")
     for eid in ("n1", "n2"):
@@ -285,7 +303,13 @@ def main() -> None:
     # an unchanged re-sync asks for no audio at all
     audio_calls.clear()
     notes_at_audio.clear()
-    sync.sync_all(col6, "https://app.example.com", "t", opener=two_phase_opener)
+    audio_timeline.clear()
+    sync.sync_all(
+        col6, "https://app.example.com", "t", opener=two_phase_opener,
+        on_progress=record_audio_progress,
+    )
+    if audio_timeline:
+        fail("an unchanged re-sync emitted audio progress: %r" % (audio_timeline,))
     if audio_calls:
         fail("an unchanged re-sync requested audio: %r" % (audio_calls,))
     if len(col6.find_notes("tag:ga_*")) != 2:
@@ -298,6 +322,7 @@ def main() -> None:
     audio_failures[0] = 2  # the audio POST and its one retry both fail
     audio_calls.clear()
     notes_at_audio.clear()
+    audio_timeline.clear()
     result7 = sync.sync_all(col7, "https://app.example.com", "t", opener=two_phase_opener)
     if len(col7.find_notes("tag:ga_*")) != 2:
         fail("an interrupted audio phase lost notes: %d found" % len(col7.find_notes("tag:ga_*")))
@@ -412,6 +437,88 @@ def main() -> None:
     if "ga_legacy_media_note" not in migrated_note11.tags or "lls_legacy_media_note" in migrated_note11.tags:
         fail("legacy note tag was not migrated: %r" % migrated_note11.tags)
     print("case 11 ok: legacy media and note are migrated without deleting the old file")
+
+    # --- case 12: archive retrieval and completion progress with real notes ---
+    tmp_archive = tempfile.mkdtemp(prefix="anki-addon-check-archive-")
+    col_archive = Collection(os.path.join(tmp_archive, "collection.anki2"))
+    archive_deck = "genau.academy::German::Archive"
+    add_note_to_deck(col_archive, sync, archive_deck, "archive_word", "der Archiv")
+    add_note_to_deck(col_archive, sync, archive_deck, "delete_me", "der Löschen")
+    archived_payload = {
+        "sets": [],
+        "words": [{"id": "archive_word"}],
+        "tombstones": [{"entryId": "delete_me", "scope": "global"}],
+        "total": 1,
+    }
+
+    def archive_opener(req, timeout=None):
+        url = req.full_url
+        if "/api/anki-sync/sets" in url:
+            return FakeRes(json.dumps({"sets": []}).encode())
+        if "/api/anki-sync/glossary" in url:
+            return FakeRes(json.dumps(make_payload(archive_deck, [])).encode())
+        if "/api/anki-sync/archived" in url:
+            return FakeRes(json.dumps(archived_payload).encode())
+        fail("unexpected archive-case url %r" % url)
+
+    archive_progress = []
+    archive_result = sync.sync_all(
+        col_archive, "https://app.example.com", "t", opener=archive_opener,
+        on_progress=lambda done, total, label: archive_progress.append((done, total))
+        if label == sync.PHASE_ARCHIVE else None,
+    )
+    if archive_progress != [(1, 2), (2, 2)]:
+        fail("archive progress wrong: %r" % (archive_progress,))
+    archived_ids = col_archive.find_notes("tag:ga_archive_word")
+    if len(archived_ids) != 1:
+        fail("expected one archived note, found %r" % (archived_ids,))
+    archived_note = col_archive.get_note(archived_ids[0])
+    archived_cards = archived_note.cards()
+    if not archived_cards or any(card.queue != QUEUE_TYPE_SUSPENDED for card in archived_cards):
+        fail("archived note cards were not suspended: %r" % (archived_cards,))
+    if col_archive.find_notes("tag:ga_delete_me"):
+        fail("global tombstone did not delete its note")
+    if archive_result["archive"]["suspended"] != 1 or archive_result["archive"]["deleted"] != 1:
+        fail("archive result counts changed: %r" % (archive_result["archive"],))
+    print("case 12 ok: archive progress suspends and deletes the expected real notes")
+
+    # --- case 13: fresh legacy collection reports all four migration phases ---
+    tmp_migration_progress = tempfile.mkdtemp(prefix="anki-addon-check-migration-progress-")
+    col_migration = Collection(os.path.join(tmp_migration_progress, "collection.anki2"))
+    old_migration = "Language Skill Up::German::Legacy"
+    new_migration = "genau.academy::German::Legacy"
+    migration_note = add_note_to_deck(
+        col_migration, sync, old_migration, "legacy_progress", "der Progress",
+    )
+    legacy_media = "lls_progress.mp3"
+    destination_media = "ga_progress.mp3"
+    migration_media_dir = col_migration.media.dir()
+    with open(os.path.join(migration_media_dir, legacy_media), "wb") as f:
+        f.write(b"legacy progress audio")
+    migration_note.tags = ["lls_legacy_progress"]
+    migration_note["Audio"] = "[sound:lls_progress.mp3]"
+    col_migration.update_note(migration_note)
+    migration_progress = []
+    sync.migrate_collection(
+        col_migration,
+        on_progress=lambda done, total: migration_progress.append((done, total)),
+    )
+    if migration_progress != [(1, 4), (2, 4), (3, 4), (4, 4)]:
+        fail("migration progress wrong: %r" % (migration_progress,))
+    if col_migration.decks.by_name(old_migration) is not None or col_migration.decks.by_name(new_migration) is None:
+        fail("migration progress case did not preserve the deck rename")
+    migrated_note = col_migration.get_note(migration_note.id)
+    if "ga_legacy_progress" not in migrated_note.tags or "lls_legacy_progress" in migrated_note.tags:
+        fail("migration progress case did not migrate the note tag")
+    if migrated_note["Audio"] != "[sound:ga_progress.mp3]":
+        fail("migration progress case did not migrate the Audio reference")
+    if not os.path.exists(os.path.join(migration_media_dir, legacy_media)):
+        fail("migration progress case deleted the old media")
+    if not os.path.exists(os.path.join(migration_media_dir, destination_media)):
+        fail("migration progress case did not copy the media")
+    if any(name != new_migration for name in card_deck_names(col_migration, migrated_note)):
+        fail("migration progress case changed card placement")
+    print("case 13 ok: migration reports four phases and preserves rename/media behavior")
 
     print("ALL OK")
 
