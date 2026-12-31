@@ -3912,6 +3912,93 @@ class SyncAllArchiveTests(unittest.TestCase):
         self.assertEqual(updated_fields["Translation"], "family doctor")
         self.assertEqual(result["archive"]["unsuspended"], 1)
 
+    def test_archive_progress_completion_follows_local_processing(self):
+        archived_payload = {
+            "sets": [],
+            "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [{"entryId": "g2", "scope": "global", "deletedAt": 1234}],
+            "total": 1,
+        }
+        opener, _ = _router(_standard_routes(archived=archived_payload))
+        col = FakeCollection()
+        events = []
+
+        def on_progress(done, total, label):
+            if label != sync.PHASE_ARCHIVE:
+                return
+            g1 = next((n for n in col.notes if "ga_g1" in n.tags), None)
+            g2_present = any("ga_g2" in n.tags for n in col.notes)
+            g1_suspended = bool(g1 and any(card.suspended for card in g1.cards()))
+            events.append((done, total, g1_suspended, g2_present))
+
+        result = sync.sync_all(
+            col, "https://app.example.com", "t", opener=opener,
+            on_progress=on_progress,
+        )
+        self.assertEqual([(event[0], event[1]) for event in events], [(1, 2), (2, 2)])
+        self.assertFalse(events[0][2])
+        self.assertTrue(events[0][3])
+        self.assertTrue(events[1][2])
+        self.assertFalse(events[1][3])
+        self.assertEqual(result["archive"]["suspended"], 1)
+        self.assertEqual(result["archive"]["deleted"], 1)
+
+    def test_archive_progress_tombstone_only_completion(self):
+        archived_payload = {
+            "sets": [], "words": [],
+            "tombstones": [{"entryId": "g1", "scope": "global", "deletedAt": 1234}],
+            "total": 0,
+        }
+        opener, _ = _router(_standard_routes(archived=archived_payload))
+        events = []
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_ARCHIVE else None,
+        )
+        self.assertEqual(events, [(0, 1), (1, 1)])
+        self.assertEqual(result["archive"]["deleted"], 1)
+
+    def test_archive_progress_empty_and_404_emit_nothing(self):
+        for archived in [
+            {"sets": [], "words": [], "tombstones": [], "total": 0},
+            None,
+        ]:
+            with self.subTest(archived=archived):
+                opener, _ = _router(_standard_routes(archived=archived))
+                events = []
+                sync.sync_all(
+                    FakeCollection(), "https://app.example.com", "t", opener=opener,
+                    on_progress=lambda done, total, label: events.append((done, total))
+                    if label == sync.PHASE_ARCHIVE else None,
+                )
+                self.assertEqual(events, [])
+
+    def test_archive_progress_partial_payload_is_not_forced_complete(self):
+        page1 = {
+            "sets": [], "words": [{"id": "g1", "setId": None, "archivedAt": 1234}],
+            "tombstones": [], "total": 3,
+        }
+        page2 = {"sets": [], "words": [], "tombstones": [], "total": 3}
+
+        def archived_handler(req):
+            payload = page1 if "offset=0" in req.full_url else page2
+            return FakeRes(json.dumps(payload).encode())
+
+        routes = [
+            (key, archived_handler if key == "/api/anki-sync/archived" else handler)
+            for key, handler in _standard_routes()
+        ]
+        opener, _ = _router(routes)
+        events = []
+        result = sync.sync_all(
+            FakeCollection(), "https://app.example.com", "t", opener=opener,
+            on_progress=lambda done, total, label: events.append((done, total))
+            if label == sync.PHASE_ARCHIVE else None,
+        )
+        self.assertEqual(events, [(1, 3), (1, 3)])
+        self.assertEqual(result["archive"]["suspended"], 1)
+
 
 # anki-archive-sync (plan task 7): result_message() archive counts display
 class ResultMessageArchiveTests(unittest.TestCase):

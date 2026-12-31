@@ -1879,8 +1879,12 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
     # the archive phase without aborting the sync.
     archive_result = {"suspended": 0, "unsuspended": 0, "deleted": 0, "skipped": 0, "archived_notes": 0}
     try:
+        archive_cb = None
+        if on_progress:
+            archive_cb = lambda done, total: emit(done, total, PHASE_ARCHIVE)
         archived_payload = pull_archived_all(
             server_url, token, timeout=timeout, opener=opener, addon_version=addon_version,
+            on_progress=archive_cb,
         )
         if archived_payload is not None:
             applied = apply_archive_signal(col, archived_payload)
@@ -1890,6 +1894,14 @@ def sync_all(col, server_url, token, on_progress=None, timeout=120, opener=None,
             archive_result["skipped"] = applied["skipped"]
             archive_result["archived_notes"] = applied.get("archived_notes", 0)
             archive_result["unsuspended"] = unsuspended
+            archive_words = archived_payload.get("words") or []
+            archive_tombstones = archived_payload.get("tombstones") or []
+            if archive_words or archive_tombstones:
+                emit(
+                    len(archive_words) + len(archive_tombstones),
+                    _archive_total(archived_payload),
+                    PHASE_ARCHIVE,
+                )
     except (TokenInvalidError, TokenExpiredError):
         raise  # token errors always propagate
     except SyncError as e:
