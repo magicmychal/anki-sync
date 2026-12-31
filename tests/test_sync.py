@@ -1952,6 +1952,23 @@ class DeckMigrationTests(unittest.TestCase):
         self.assertEqual(col.decks.rename_calls, [])
         self.assertEqual(col.decks.remove_calls, [])
 
+    def test_child_deck_guard_with_object_results(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        old_name = "Language Skill Up::German"
+        old_child = old_name + "::Legacy"
+        old_id = col.decks.id(old_name)
+        col.decks.id(old_child)
+        target_id = col.decks.id("genau.academy::German")
+
+        with self.assertRaises(sync.SyncError) as ctx:
+            sync._merge_deck_into_target(col, old_name, old_id, target_id)
+
+        self.assertIn("still has child decks", str(ctx.exception))
+        self.assertEqual(col.decks.remove_calls, [])
+        self.assertIn(old_name, col.decks.names)
+        self.assertIn(old_child, col.decks.names)
+
     def test_filtered_descendant_protection_with_object_results(self):
         col = FakeCollection()
         col.decks.object_results = True
@@ -2124,6 +2141,34 @@ class DeckFallbackTests(unittest.TestCase):
 
         self.assertIn(old_name, col.decks.names)
         self.assertEqual(col.decks.remove_calls, [])
+
+    def test_stale_old_id_with_object_results_does_not_remove_deck(self):
+        col = FakeCollection()
+        col.decks.object_results = True
+        model = self._model(col)
+        old_name = "Language Skill Up::German"
+        old_id = col.decks.id(old_name)
+        self._add_note(col, model, old_id, "ga_old", "der Alte")
+        before = [
+            (note.id, list(note.tags), list(note.fields),
+             [card.did for card in note.cards()])
+            for note in col.notes
+        ]
+        col.decks.names["Renamed::Deck"] = col.decks.names.pop(old_name)
+
+        removed = sync._fallback_failed_decks(col, [(old_name, old_id)])
+
+        self.assertFalse(removed)
+        self.assertIn("Renamed::Deck", col.decks.names)
+        self.assertEqual(col.decks.remove_calls, [])
+        self.assertEqual(
+            [
+                (note.id, list(note.tags), list(note.fields),
+                 [card.did for card in note.cards()])
+                for note in col.notes
+            ],
+            before,
+        )
 
     def test_stale_old_id_does_not_remove_deck(self):
         col = FakeCollection()

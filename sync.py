@@ -1541,7 +1541,9 @@ def _merge_deck_into_target(col, old_name, old_id, target_id):
     child_prefix = old_name + "::"
     if any(
         name.startswith(child_prefix)
-        for name, _deck_id in col.decks.all_names_and_ids()
+        for name, _deck_id in _deck_name_id_pairs(
+            col.decks.all_names_and_ids()
+        )
     ):
         raise SyncError("Legacy deck %s still has child decks" % old_name)
     # The source is empty and has no children: this is merge cleanup, not the
