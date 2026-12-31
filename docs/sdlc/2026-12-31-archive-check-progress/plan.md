@@ -334,3 +334,16 @@ full suite is trusted.
 | AC4–AC5 | 5, 6, 7, 8 |
 | AC6 | 4, 7, 8 |
 | AC8 | 1–7 and the manual UI check in Task 8 |
+
+## Done vs plan
+
+- Task 1 — as planned (`f46f4e7`).
+- Task 2 — as planned (`e3bd85c`).
+- Task 3 — as planned (`a47b959`).
+- Task 4 — as planned (`d811728`).
+- Task 5 — as planned (`7edb624`).
+- Task 6 — as planned (`32dbee0`).
+- Task 7 — as planned (`e3b6979`); the real-Anki harness passed on 2.1.50,
+  26.09.5, and 26.11.
+- Task 8 — verification in progress; final automated and manual GUI evidence
+  will be recorded in `validation.md`.
